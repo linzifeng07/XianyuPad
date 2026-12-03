@@ -2,7 +2,12 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
-SRC_IPA="${ROOT_DIR}/闲鱼 - 上闲鱼赚一笔_7.29.30.ipa"
+SRC_IPA="${1:-${ROOT_DIR}/闲鱼 - 上闲鱼赚一笔_7.29.30.ipa}"
+if [ ! -f "${SRC_IPA}" ]; then
+  echo "Error: source IPA not found at ${SRC_IPA}" >&2
+  echo "Usage: bash build_ipa.sh [/path/to/decrypted_xianyu.ipa]" >&2
+  exit 1
+fi
 BUILD_DIR="${ROOT_DIR}/build"
 WORK_PAYLOAD="${BUILD_DIR}/work"
 OUT_DIR="${ROOT_DIR}/dist"

@@ -1,8 +1,19 @@
 # XianyuPad
 
-适用于 iPadOS **台前调度（Stage Manager）**、分屏多任务与大屏横竖屏体验优化的闲鱼客户端（`Runner` v7.29.30）运行时插件与本地重打包工具链。通过注入轻量动态库 `libXianyuPad.dylib` 与修改 `Info.plist`，在保持原版功能完整的同时实现大屏多列适配、私信宽屏分栏、首页双指捏合调列、广告去重与「我的」居中卡片流优化。
+适用于 **iOS / iPadOS 15.0 及以上**（支持 iPad 分屏/台前调度自由窗口、横竖屏与 iPhone 通用设备）的闲鱼客户端（`Runner` v7.29.30）运行时插件与本地重打包工具链。通过注入轻量动态库 `libXianyuPad.dylib`（`-miphoneos-version-min=15.0`）与修改 `Info.plist`，在保持原版功能完整的同时实现大屏多列适配、私信宽屏分栏、首页双指捏合调列、广告去重与「我的」居中卡片流优化。
 
 > **免责声明**：本仓库**仅包含自研源码与构建脚本**，不包含任何第三方应用安装包（`.ipa`）或商业资源。请仅用于学习与个人设备自用研究，并自行提供合规获取的未加密原版 `.ipa`。
+
+---
+
+## 系统与设备支持
+
+- **最低系统版本**：`iOS / iPadOS 15.0`（支持 iOS 15 / 16 / 17 / 18+）
+  - **iOS 15–16**：为 `FMRootViewController` 与 `FMSplitHostViewController` 提供 `overrideTraitCollectionForChildViewController:` / `traitCollection` 运行时回退，避免调用仅 iOS 16+/17+/26+ 才提供的几何与自适应 TabBar API。
+  - **iOS 17–18+**：使用 `UITraitOverrides` 与完整 `UIWindowScene` 几何变更同步，同时屏蔽高版本 SDK 引入的私有系统特征接口防止旧系统闪退。
+- **设备形态**：
+  - **iPad**：解锁通用设备家族、全四向旋转、iPadOS 15 分屏/侧拉及 iPadOS 16+ 台前调度自由调节、宽屏私信双栏与「我的」760pt 居中卡片流；
+  - **iPhone**：自动按设备类型隔离 iPad 专属分栏/折叠态覆写，保留原汁原味的单手布局，同时可用广告屏蔽、「我的」精简与首页双指调列（1–4 列）。
 
 ---
 

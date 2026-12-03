@@ -50,6 +50,15 @@ static inline UIWindowScene *XPActiveWindowScene(void) {
     return nil;
 }
 
+static inline BOOL XPIsPadDevice(void) {
+    static BOOL isPad = NO;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        isPad = ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad);
+    });
+    return isPad;
+}
+
 static inline UIWindow *XPActiveKeyWindow(void) {
     if (!NSThread.isMainThread) return nil;
     UIWindowScene *ws = XPActiveWindowScene();
@@ -73,6 +82,23 @@ static inline UIWindow *XPActiveKeyWindow(void) {
             return ws.windows.firstObject;
         }
     }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    NSArray<UIWindow *> *legacyWindows = UIApplication.sharedApplication.windows;
+    for (UIWindow *w in legacyWindows) {
+        if (w.isKeyWindow && w.bounds.size.width > 100.0 && w.bounds.size.height > 100.0) {
+            XPUpdateCachedWindowBounds(CGRectMake(0, 0, w.bounds.size.width, w.bounds.size.height));
+            return w;
+        }
+    }
+    for (UIWindow *w in legacyWindows) {
+        if (!w.isHidden && w.windowLevel == UIWindowLevelNormal &&
+            w.bounds.size.width > 100.0 && w.bounds.size.height > 100.0) {
+            XPUpdateCachedWindowBounds(CGRectMake(0, 0, w.bounds.size.width, w.bounds.size.height));
+            return w;
+        }
+    }
+#pragma clang diagnostic pop
     return nil;
 }
 
