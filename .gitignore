@@ -1,0 +1,14 @@
+# Build outputs & binaries
+build/
+dist/
+*.ipa
+*.dylib
+*.o
+*.dSYM/
+
+# macOS / Editors
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/

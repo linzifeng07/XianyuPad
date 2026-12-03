@@ -1,0 +1,1647 @@
+#import "XianyuPadCommon.h"
+#import <QuartzCore/QuartzCore.h>
+
+static os_unfair_lock gXPBoundsLock = OS_UNFAIR_LOCK_INIT;
+static CGRect gXPCachedWindowBounds = {{0, 0}, {0, 0}};
+static BOOL gXPHasCachedBounds = NO;
+
+void XPUpdateCachedWindowBounds(CGRect bounds) {
+    if (bounds.size.width < 100.0 || bounds.size.height < 100.0) return;
+    os_unfair_lock_lock(&gXPBoundsLock);
+    gXPCachedWindowBounds = CGRectMake(0, 0, bounds.size.width, bounds.size.height);
+    gXPHasCachedBounds = YES;
+    os_unfair_lock_unlock(&gXPBoundsLock);
+}
+
+CGRect XPGetCachedWindowBounds(BOOL *outHasBounds) {
+    os_unfair_lock_lock(&gXPBoundsLock);
+    BOOL has = gXPHasCachedBounds;
+    CGRect rect = gXPCachedWindowBounds;
+    os_unfair_lock_unlock(&gXPBoundsLock);
+    if (outHasBounds) *outHasBounds = has;
+    return rect;
+}
+
+// ---------------------------------------------------------------------------
+// Thread-local flag to steer FMRootViewController onto modern Foldable/Adaptive
+// tab architecture (FMTabBar + FMFoldableTabLayoutCoordinator + FMSplitHost).
+// ---------------------------------------------------------------------------
+static _Thread_local BOOL gXPForceNotIPad = NO;
+
+static const void *kXPLastCollectionWidthKey = &kXPLastCollectionWidthKey;
+static const void *kXPBordersAddedKey = &kXPBordersAddedKey;
+static const void *kXPLeftBorderKey = &kXPLeftBorderKey;
+static const void *kXPRightBorderKey = &kXPRightBorderKey;
+
+static BOOL gXPLayoutRefreshScheduled = NO;
+
+static BOOL XPHasActiveSplitSecondaryInVC(UIViewController *vc) {
+    if (!vc) return NO;
+    if ([NSStringFromClass([vc class]) isEqualToString:@"FMSplitHostViewController"]) {
+        if ([vc respondsToSelector:@selector(visiblePanes)]) {
+            NSArray *panes = ((id (*)(id, SEL))objc_msgSend)(vc, @selector(visiblePanes));
+            if (panes.count > 1) return YES;
+        }
+        if ([vc respondsToSelector:@selector(secondaryNavigationController)]) {
+            UINavigationController *sec = ((id (*)(id, SEL))objc_msgSend)(vc, @selector(secondaryNavigationController));
+            if (sec && sec.viewControllers.count > 0 && vc.view.bounds.size.width >= 860.0) {
+                return YES;
+            }
+        }
+    }
+    for (UIViewController *child in vc.childViewControllers) {
+        if (XPHasActiveSplitSecondaryInVC(child)) return YES;
+    }
+    if (vc.presentedViewController && XPHasActiveSplitSecondaryInVC(vc.presentedViewController)) {
+        return YES;
+    }
+    return NO;
+}
+
+// ---------------------------------------------------------------------------
+// Recursive layout synchronization after Stage Manager resize
+// ---------------------------------------------------------------------------
+static void XPRefreshViewHierarchy(UIView *view) {
+    if (!view) return;
+    if ([view isKindOfClass:[UICollectionView class]]) {
+        UICollectionView *cv = (UICollectionView *)view;
+        UICollectionViewLayout *layout = cv.collectionViewLayout;
+        NSString *layoutName = NSStringFromClass([layout class]);
+        NSString *cvName = NSStringFromClass([cv class]);
+        if ([layoutName containsString:@"Waterfall"] ||
+            [layoutName isEqualToString:@"FMHomeTabPageLayout"] ||
+            [cvName containsString:@"FMHome"] ||
+            [cvName containsString:@"Search"]) {
+            [layout invalidateLayout];
+            [cv setNeedsLayout];
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        XPRefreshViewHierarchy(sub);
+    }
+}
+
+static const void *kXPLastTraitSizeClassKey = &kXPLastTraitSizeClassKey;
+
+static void XPUpdateHorizontalSizeClassForVC(UIViewController *vc, CGFloat width) {
+    if (!vc || width < 100.0) return;
+    if (@available(iOS 17.0, *)) {
+        UIUserInterfaceSizeClass target = XPIsWideSplitWidth(width)
+            ? UIUserInterfaceSizeClassRegular
+            : UIUserInterfaceSizeClassCompact;
+        id<UITraitOverrides> overrides = vc.traitOverrides;
+        if (!overrides) return;
+
+        // UITraitOverrides raises NSInternalInconsistencyException inside
+        // -[_UITraitOverrides _valueForNSIntegerTraitToken:] if horizontalSizeClass
+        // getter is called before the trait is present in the overrides table.
+        Class hTraitCls = objc_getClass("UITraitHorizontalSizeClass");
+        BOOL shouldUpdate = YES;
+        if (hTraitCls && [overrides respondsToSelector:@selector(containsTrait:)]) {
+            if ([overrides containsTrait:(Class<UITraitDefinition>)hTraitCls]) {
+                shouldUpdate = (overrides.horizontalSizeClass != target);
+            }
+        } else {
+            NSNumber *cached = objc_getAssociatedObject(vc, kXPLastTraitSizeClassKey);
+            shouldUpdate = (!cached || cached.integerValue != target);
+        }
+
+        if (shouldUpdate) {
+            overrides.horizontalSizeClass = target;
+            objc_setAssociatedObject(vc, kXPLastTraitSizeClassKey, @(target), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+}
+
+static BOOL XPShouldRunAdaptiveTabBarLayout(UIViewController *vc) {
+    if (!vc) return NO;
+    // -[FMRootViewController layoutAdaptiveTabBar] calls -[UITraitCollection verticalBarEdge]
+    // (iOS 26+ SDK API), which throws doesNotRecognizeSelector: on iPadOS 18.
+    SEL verticalEdgeSel = NSSelectorFromString(@"verticalBarEdge");
+    if (![UITraitCollection instancesRespondToSelector:verticalEdgeSel]) {
+        return NO;
+    }
+    SEL usesAdaptiveSel = NSSelectorFromString(@"usesAdaptiveTabLayout");
+    if ([vc respondsToSelector:usesAdaptiveSel]) {
+        return ((BOOL (*)(id, SEL))objc_msgSend)(vc, usesAdaptiveSel);
+    }
+    return YES;
+}
+
+static void XPUpdateFMRootTabBarLayout(UIViewController *vc) {
+    if (!vc) return;
+    if (XPShouldRunAdaptiveTabBarLayout(vc)) {
+        if ([vc respondsToSelector:@selector(layoutAdaptiveTabBar)]) {
+            ((void (*)(id, SEL))objc_msgSend)(vc, @selector(layoutAdaptiveTabBar));
+        }
+        if ([vc respondsToSelector:@selector(updateAdaptiveSystemTabBarVisibility)]) {
+            ((void (*)(id, SEL))objc_msgSend)(vc, @selector(updateAdaptiveSystemTabBarVisibility));
+        }
+    } else if ([vc isViewLoaded]) {
+        [vc.view setNeedsLayout];
+    }
+}
+
+static void XPRefreshControllerHierarchy(UIViewController *vc) {
+    if (!vc) return;
+    NSString *clsName = NSStringFromClass([vc class]);
+    CGFloat refW = (vc.isViewLoaded && vc.view.bounds.size.width > 100.0)
+        ? vc.view.bounds.size.width
+        : XPActiveWindowSize().width;
+    if ([clsName isEqualToString:@"FMRootViewController"]) {
+        XPUpdateHorizontalSizeClassForVC(vc, refW);
+        XPUpdateFMRootTabBarLayout(vc);
+    } else if ([clsName isEqualToString:@"FMSplitHostViewController"]) {
+        XPUpdateHorizontalSizeClassForVC(vc, refW);
+        if ([vc respondsToSelector:@selector(updatePaneLayout)]) {
+            ((void (*)(id, SEL))objc_msgSend)(vc, @selector(updatePaneLayout));
+        }
+    } else if ([clsName isEqualToString:@"FMHomeViewController"] ||
+               [clsName isEqualToString:@"_TtC12XSearchSwift29MainSearchFeedsViewController"]) {
+        [vc.view setNeedsLayout];
+    }
+
+    for (UIViewController *child in vc.childViewControllers) {
+        XPRefreshControllerHierarchy(child);
+    }
+    if (vc.presentedViewController) {
+        XPRefreshControllerHierarchy(vc.presentedViewController);
+    }
+}
+
+static void XPSyncWindowMetricsAndScheduleRefresh(UIWindow *window) {
+    CGSize winSize = window ? window.bounds.size : XPActiveWindowSize();
+    if (winSize.width < 100.0 || winSize.height < 100.0) return;
+    XPUpdateCachedWindowBounds(CGRectMake(0, 0, winSize.width, winSize.height));
+
+    Class tbCfgCls = objc_getClass("TBIPadConfig");
+    if (tbCfgCls && [tbCfgCls respondsToSelector:@selector(sharedInstance)]) {
+        id cfg = ((id (*)(id, SEL))objc_msgSend)(tbCfgCls, @selector(sharedInstance));
+        if (cfg) {
+            if ([cfg respondsToSelector:@selector(setIsIPad:)]) {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(cfg, @selector(setIsIPad:), YES);
+            }
+            if ([cfg respondsToSelector:@selector(setWindowSize:)]) {
+                ((void (*)(id, SEL, CGSize))objc_msgSend)(cfg, @selector(setWindowSize:), winSize);
+            }
+            if ([cfg respondsToSelector:@selector(setDeviceSize:)]) {
+                ((void (*)(id, SEL, CGSize))objc_msgSend)(cfg, @selector(setDeviceSize:), winSize);
+            }
+            if ([cfg respondsToSelector:@selector(setIsPortrait:)]) {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(cfg, @selector(setIsPortrait:), winSize.height >= winSize.width);
+            }
+        }
+    }
+
+    if (gXPLayoutRefreshScheduled) return;
+    gXPLayoutRefreshScheduled = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.03 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        gXPLayoutRefreshScheduled = NO;
+        UIWindow *activeWin = XPActiveKeyWindow();
+        if (!activeWin) return;
+        CGSize curSize = activeWin.bounds.size;
+        XPUpdateCachedWindowBounds(CGRectMake(0, 0, curSize.width, curSize.height));
+
+        [NSNotificationCenter.defaultCenter postNotificationName:@"FMFoldPostureDidChangeNotification" object:nil];
+        [NSNotificationCenter.defaultCenter postNotificationName:@"kTBIpadWillTransitionToSizeNotification"
+                                                          object:nil
+                                                        userInfo:@{@"kTBIpadTransitionSizeKey": [NSValue valueWithCGSize:curSize]}];
+
+        XPRefreshControllerHierarchy(activeWin.rootViewController);
+        XPRefreshViewHierarchy(activeWin);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 1. Contextual UIScreen.bounds / applicationFrame override for app binaries
+// ---------------------------------------------------------------------------
+static BOOL XPIsAppLayoutCaller(void *retAddr) {
+    Dl_info info;
+    if (dladdr(retAddr, &info) && info.dli_fname) {
+        return (strstr(info.dli_fname, "/Runner.app/Runner") != NULL ||
+                strstr(info.dli_fname, "/Frameworks/yoga") != NULL ||
+                strstr(info.dli_fname, "/Frameworks/kun_bridge") != NULL);
+    }
+    return NO;
+}
+
+static IMP orig_UIScreen_bounds = NULL;
+static CGRect hook_UIScreen_bounds(UIScreen *self, SEL _cmd) {
+    CGRect origRect = ((CGRect (*)(id, SEL))orig_UIScreen_bounds)(self, _cmd);
+    if (self != [UIScreen mainScreen]) return origRect;
+    if (XPIsAppLayoutCaller(__builtin_return_address(0))) {
+        BOOL found = NO;
+        CGRect winBounds = XPActiveWindowBounds(&found);
+        if (found && winBounds.size.width > 100.0 && winBounds.size.height > 100.0) {
+            return winBounds;
+        }
+    }
+    return origRect;
+}
+
+static IMP orig_UIScreen_appFrame = NULL;
+static CGRect hook_UIScreen_appFrame(UIScreen *self, SEL _cmd) {
+    CGRect origRect = ((CGRect (*)(id, SEL))orig_UIScreen_appFrame)(self, _cmd);
+    if (self != [UIScreen mainScreen]) return origRect;
+    if (XPIsAppLayoutCaller(__builtin_return_address(0))) {
+        BOOL found = NO;
+        CGRect winBounds = XPActiveWindowBounds(&found);
+        if (found && winBounds.size.width > 100.0 && winBounds.size.height > 100.0) {
+            return winBounds;
+        }
+    }
+    return origRect;
+}
+
+// ---------------------------------------------------------------------------
+// 2. FMSceneDelegate hooks (Stage Manager geometry & orientation)
+// ---------------------------------------------------------------------------
+static BOOL XPIsPrivacyShowingNow(void);
+
+static IMP orig_FMSceneDelegate_willConnect = NULL;
+static void hook_FMSceneDelegate_willConnect(id self, SEL _cmd, id scene, id session, id options) {
+    XPLog(@"FMSceneDelegate willConnect begin (scene=%@, privacy=%d)", scene, XPIsPrivacyShowingNow());
+    ((void (*)(id, SEL, id, id, id))orig_FMSceneDelegate_willConnect)(self, _cmd, scene, session, options);
+    UIWindow *winNow = [self respondsToSelector:@selector(window)] ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(window)) : nil;
+    XPLog(@"FMSceneDelegate willConnect end (win=%@, bounds=%@, rootVC=%@)",
+          winNow, winNow ? NSStringFromCGRect(winNow.bounds) : @"(nil)", winNow.rootViewController);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIWindow *win = [self respondsToSelector:@selector(window)] ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(window)) : XPActiveKeyWindow();
+        XPSyncWindowMetricsAndScheduleRefresh(win);
+    });
+}
+
+static IMP orig_FMSceneDelegate_didUpdateCoord = NULL;
+static void hook_FMSceneDelegate_didUpdateCoord(id self, SEL _cmd, id windowScene, id prevSpace, NSInteger prevOrient, id prevTraits) {
+    ((void (*)(id, SEL, id, id, NSInteger, id))orig_FMSceneDelegate_didUpdateCoord)(self, _cmd, windowScene, prevSpace, prevOrient, prevTraits);
+    UIWindow *win = [self respondsToSelector:@selector(window)] ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(window)) : XPActiveKeyWindow();
+    XPSyncWindowMetricsAndScheduleRefresh(win);
+}
+
+static IMP orig_FMSceneDelegate_didUpdateGeom = NULL;
+static void hook_FMSceneDelegate_didUpdateGeom(id self, SEL _cmd, id windowScene, id prevGeom) {
+    ((void (*)(id, SEL, id, id))orig_FMSceneDelegate_didUpdateGeom)(self, _cmd, windowScene, prevGeom);
+    UIWindow *win = [self respondsToSelector:@selector(window)] ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(window)) : XPActiveKeyWindow();
+    XPSyncWindowMetricsAndScheduleRefresh(win);
+}
+
+static IMP orig_FMSceneDelegate_orientations = NULL;
+static NSUInteger hook_FMSceneDelegate_orientations(id self, SEL _cmd, id windowScene) {
+    if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad) {
+        return UIInterfaceOrientationMaskAll;
+    }
+    return ((NSUInteger (*)(id, SEL, id))orig_FMSceneDelegate_orientations)(self, _cmd, windowScene);
+}
+
+// ---------------------------------------------------------------------------
+// 3. FMViewUtils & FMiOSVersion & FMRootViewController (Unlock Foldable/Split)
+// ---------------------------------------------------------------------------
+static volatile BOOL gXPRootVCActive = NO;
+
+static BOOL XPIsPrivacyShowingNow(void) {
+    if (!NSThread.isMainThread) return NO;
+    Class pmCls = objc_getClass("FMPolicyManager");
+    SEL shareSel = NSSelectorFromString(@"shareInstance");
+    if (pmCls && [pmCls respondsToSelector:shareSel]) {
+        id mgr = ((id (*)(id, SEL))objc_msgSend)(pmCls, shareSel);
+        SEL privSel = NSSelectorFromString(@"isPrivacyShow");
+        if (mgr && [mgr respondsToSelector:privSel]) {
+            if (((BOOL (*)(id, SEL))objc_msgSend)(mgr, privSel)) {
+                return YES;
+            }
+        }
+    }
+    UIWindow *win = XPActiveKeyWindow();
+    Class policyAlertCls = objc_getClass("FMPolicyAlertView");
+    if (policyAlertCls && win) {
+        for (UIView *sub in win.subviews) {
+            if ([sub isKindOfClass:policyAlertCls]) return YES;
+        }
+        if (win.rootViewController.isViewLoaded) {
+            for (UIView *sub in win.rootViewController.view.subviews) {
+                if ([sub isKindOfClass:policyAlertCls]) return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+static IMP orig_FMiOSVersion_isIPad = NULL;
+static BOOL hook_FMiOSVersion_isIPad(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    if (gXPForceNotIPad) return NO;
+    return ((BOOL (*)(id, SEL))orig_FMiOSVersion_isIPad)(self, _cmd);
+}
+
+static IMP orig_FMViewUtils_isFoldable = NULL;
+static BOOL hook_FMViewUtils_isFoldable(id self, SEL _cmd) {
+    (void)orig_FMViewUtils_isFoldable;
+    (void)self; (void)_cmd;
+    // Defer foldable UI until policy acceptance finishes and FMRootViewController loads,
+    // preventing FMPolicyAlertView from hitting foldable SafeArea constraints pre-scene.
+    if (!gXPRootVCActive) return NO;
+    if (XPIsPrivacyShowingNow()) return NO;
+    return YES;
+}
+
+static IMP orig_FMViewUtils_foldPosture = NULL;
+static NSInteger hook_FMViewUtils_foldPosture(id self, SEL _cmd, UIView *view) {
+    (void)orig_FMViewUtils_foldPosture;
+    (void)self; (void)_cmd;
+    CGFloat w = XPActiveWindowSize().width;
+    if ([view isKindOfClass:[UIView class]]) {
+        if (view.window && view.window.bounds.size.width > 100.0) {
+            w = view.window.bounds.size.width;
+        } else if (view.bounds.size.width > 100.0) {
+            w = view.bounds.size.width;
+        }
+    }
+    return XPIsWideSplitWidth(w) ? 2 : 1;
+}
+
+static _Thread_local BOOL gXPInRootViewWillLayout = NO;
+
+static IMP orig_FMAppDelegate_didFinish = NULL;
+static BOOL hook_FMAppDelegate_didFinish(id self, SEL _cmd, id app, id opts) {
+    XPLog(@"FMAppDelegate application:didFinishLaunching begin");
+    BOOL ret = ((BOOL (*)(id, SEL, id, id))orig_FMAppDelegate_didFinish)(self, _cmd, app, opts);
+    XPLog(@"FMAppDelegate application:didFinishLaunching end -> %d", ret);
+    return ret;
+}
+
+static IMP orig_FMAppDelegate_safeDidFinish = NULL;
+static BOOL hook_FMAppDelegate_safeDidFinish(id self, SEL _cmd, id app, id opts) {
+    XPLog(@"FMAppDelegate fmSafeModeApplication:didFinishLaunching begin");
+    BOOL ret = ((BOOL (*)(id, SEL, id, id))orig_FMAppDelegate_safeDidFinish)(self, _cmd, app, opts);
+    XPLog(@"FMAppDelegate fmSafeModeApplication:didFinishLaunching end -> %d (privacy=%d)", ret, XPIsPrivacyShowingNow());
+    return ret;
+}
+
+static IMP orig_FMAppDelegate_dealSafe = NULL;
+static BOOL hook_FMAppDelegate_dealSafe(id self, SEL _cmd, id app, id opts) {
+    XPLog(@"FMAppDelegate dealSafeModelWithAPPlication begin");
+    BOOL ret = ((BOOL (*)(id, SEL, id, id))orig_FMAppDelegate_dealSafe)(self, _cmd, app, opts);
+    XPLog(@"FMAppDelegate dealSafeModelWithAPPlication end -> %d", ret);
+    return ret;
+}
+
+static IMP orig_FMRoot_init = NULL;
+static id hook_FMRoot_init(id self, SEL _cmd) {
+    id obj = ((id (*)(id, SEL))orig_FMRoot_init)(self, _cmd);
+    XPLog(@"FMRootViewController init -> %@", obj);
+    return obj;
+}
+
+static IMP orig_FMRoot_loadView = NULL;
+static void hook_FMRoot_loadView(UIViewController *self, SEL _cmd) {
+    BOOL privacy = XPIsPrivacyShowingNow();
+    XPLog(@"FMRootViewController loadView begin (privacy=%d)", privacy);
+    if (!privacy) {
+        gXPRootVCActive = YES;
+    }
+    ((void (*)(id, SEL))orig_FMRoot_loadView)(self, _cmd);
+    if (self.isViewLoaded && self.view.window && self.view.bounds.size.width > 100.0) {
+        XPUpdateHorizontalSizeClassForVC(self, self.view.bounds.size.width);
+    }
+    XPLog(@"FMRootViewController loadView end");
+}
+
+static IMP orig_FMRoot_viewWillLayout = NULL;
+static void hook_FMRoot_viewWillLayout(UIViewController *self, SEL _cmd) {
+    if (!XPIsPrivacyShowingNow()) {
+        gXPRootVCActive = YES;
+    }
+    if (!gXPInRootViewWillLayout && self.isViewLoaded && self.view.window && self.view.bounds.size.width > 100.0) {
+        gXPInRootViewWillLayout = YES;
+        XPUpdateHorizontalSizeClassForVC(self, self.view.bounds.size.width);
+        gXPInRootViewWillLayout = NO;
+    }
+    if (orig_FMRoot_viewWillLayout) {
+        ((void (*)(id, SEL))orig_FMRoot_viewWillLayout)(self, _cmd);
+    }
+}
+
+static IMP orig_FMRoot_viewDidAppear = NULL;
+static void hook_FMRoot_viewDidAppear(UIViewController *self, SEL _cmd, BOOL animated) {
+    XPLog(@"FMRootViewController viewDidAppear (animated=%d, bounds=%@)",
+          animated, self.isViewLoaded ? NSStringFromCGRect(self.view.bounds) : @"(unloaded)");
+    if (orig_FMRoot_viewDidAppear) {
+        ((void (*)(id, SEL, BOOL))orig_FMRoot_viewDidAppear)(self, _cmd, animated);
+    }
+}
+
+static IMP orig_FMRoot_loadTabs = NULL;
+static void hook_FMRoot_loadTabs(id self, SEL _cmd) {
+    BOOL privacy = XPIsPrivacyShowingNow();
+    XPLog(@"FMRootViewController loadTabBarViewControllers begin (privacy=%d)", privacy);
+    if (!privacy) {
+        gXPRootVCActive = YES;
+    }
+    gXPForceNotIPad = YES;
+    ((void (*)(id, SEL))orig_FMRoot_loadTabs)(self, _cmd);
+    gXPForceNotIPad = NO;
+    XPLog(@"FMRootViewController loadTabBarViewControllers end");
+}
+
+static IMP orig_FMRoot_willTransition = NULL;
+static void hook_FMRoot_willTransition(UIViewController *self, SEL _cmd, CGSize size, id<UIViewControllerTransitionCoordinator> coordinator) {
+    XPUpdateCachedWindowBounds(CGRectMake(0, 0, size.width, size.height));
+    XPUpdateHorizontalSizeClassForVC(self, size.width);
+    ((void (*)(id, SEL, CGSize, id))orig_FMRoot_willTransition)(self, _cmd, size, coordinator);
+    [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+        (void)ctx;
+        XPUpdateHorizontalSizeClassForVC(self, size.width);
+        XPUpdateFMRootTabBarLayout(self);
+    } completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+        (void)ctx;
+        XPSyncWindowMetricsAndScheduleRefresh(self.view.window);
+    }];
+}
+
+// ---------------------------------------------------------------------------
+// 4. FMSplitHostViewController (Scheme A: >= 860pt dual-pane, < 860pt single)
+// ---------------------------------------------------------------------------
+static CGFloat XPPrimaryPaneWidthForTotalWidth(CGFloat totalWidth) {
+    // Conversation list occupies the smaller left portion (~28%, 300-370pt),
+    // leaving >= 65% (at least 540pt) for chat detail on the right.
+    CGFloat pw = floor(totalWidth * 0.28);
+    if (pw < 300.0) pw = 300.0;
+    if (pw > 370.0) pw = 370.0;
+    if (totalWidth - pw < 540.0) {
+        pw = MAX(280.0, totalWidth - 540.0);
+    }
+    return pw;
+}
+
+static IMP orig_FMSplit_resolvePrimarySecondary = NULL;
+static BOOL hook_FMSplit_resolvePrimarySecondary(UIViewController *self, SEL _cmd, CGRect *primaryFrame, CGRect *secondaryFrame) {
+    CGRect bounds = self.view.bounds;
+    if (bounds.size.width < 860.0) {
+        if (primaryFrame) *primaryFrame = bounds;
+        if (secondaryFrame) *secondaryFrame = CGRectZero;
+        return NO;
+    }
+    BOOL origRes = ((BOOL (*)(id, SEL, CGRect *, CGRect *))orig_FMSplit_resolvePrimarySecondary)(self, _cmd, primaryFrame, secondaryFrame);
+    UINavigationController *secNav = [self respondsToSelector:@selector(secondaryNavigationController)]
+        ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(secondaryNavigationController))
+        : nil;
+    if ((origRes || (secNav && secNav.viewControllers.count > 0)) && primaryFrame && secondaryFrame) {
+        CGFloat pw = XPPrimaryPaneWidthForTotalWidth(bounds.size.width);
+        *primaryFrame = CGRectMake(0.0, 0.0, pw, bounds.size.height);
+        *secondaryFrame = CGRectMake(pw, 0.0, bounds.size.width - pw, bounds.size.height);
+        return YES;
+    }
+    return origRes;
+}
+
+static IMP orig_FMSplit_preferredFraction = NULL;
+static double hook_FMSplit_preferredFraction(UIViewController *self, SEL _cmd) {
+    (void)orig_FMSplit_preferredFraction;
+    CGFloat w = self.isViewLoaded ? self.view.bounds.size.width : XPActiveWindowSize().width;
+    if (w >= 860.0) {
+        return XPPrimaryPaneWidthForTotalWidth(w) / w;
+    }
+    return 0.28;
+}
+
+static IMP orig_FMSplit_minPrimaryWidth = NULL;
+static double hook_FMSplit_minPrimaryWidth(id self, SEL _cmd) {
+    double origMin = ((double (*)(id, SEL))orig_FMSplit_minPrimaryWidth)(self, _cmd);
+    return (origMin > 300.0 || origMin <= 0.0) ? 280.0 : origMin;
+}
+
+static IMP orig_FMSplit_configureFraction = NULL;
+static void hook_FMSplit_configureFraction(UIViewController *self, SEL _cmd, double fraction, BOOL showsTarget, BOOL reservesInset) {
+    CGFloat w = self.isViewLoaded ? self.view.bounds.size.width : XPActiveWindowSize().width;
+    double targetFraction = (w >= 860.0) ? (XPPrimaryPaneWidthForTotalWidth(w) / w) : 0.28;
+    if (fraction > targetFraction) fraction = targetFraction;
+    ((void (*)(id, SEL, double, BOOL, BOOL))orig_FMSplit_configureFraction)(self, _cmd, fraction, showsTarget, reservesInset);
+}
+
+static IMP orig_FMSplitRule_preferredFraction = NULL;
+static double hook_FMSplitRule_preferredFraction(id self, SEL _cmd) {
+    double orig = ((double (*)(id, SEL))orig_FMSplitRule_preferredFraction)(self, _cmd);
+    return (orig > 0.30 || orig <= 0.0) ? 0.28 : orig;
+}
+
+static IMP orig_FMSplitRule_setPreferredFraction = NULL;
+static void hook_FMSplitRule_setPreferredFraction(id self, SEL _cmd, double fraction) {
+    if (fraction > 0.30 || fraction <= 0.0) fraction = 0.28;
+    ((void (*)(id, SEL, double))orig_FMSplitRule_setPreferredFraction)(self, _cmd, fraction);
+}
+
+static IMP orig_FMSplit_orientations = NULL;
+static NSUInteger hook_FMSplit_orientations(id self, SEL _cmd) {
+    if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad) {
+        return UIInterfaceOrientationMaskAll;
+    }
+    return ((NSUInteger (*)(id, SEL))orig_FMSplit_orientations)(self, _cmd);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Window Metric Providers
+// ---------------------------------------------------------------------------
+static IMP orig_TBIPadConfig_windowSize = NULL;
+static IMP orig_TBIPadConfig_deviceSize = NULL;
+static CGSize hook_TBIPadConfig_windowSize(id self, SEL _cmd) {
+    (void)orig_TBIPadConfig_windowSize;
+    (void)orig_TBIPadConfig_deviceSize;
+    return XPActiveWindowSize();
+}
+
+static IMP orig_TBIPadConfig_isIPad = NULL;
+static BOOL hook_TBIPadConfig_isIPad(id self, SEL _cmd) {
+    (void)orig_TBIPadConfig_isIPad;
+    return YES;
+}
+
+static IMP orig_TBIPadConfig_isPortrait = NULL;
+static BOOL hook_TBIPadConfig_isPortrait(id self, SEL _cmd) {
+    (void)orig_TBIPadConfig_isPortrait;
+    CGSize s = XPActiveWindowSize();
+    return s.height >= s.width;
+}
+
+static IMP orig_TBIPadConfig_sizeClass = NULL;
+static NSUInteger hook_TBIPadConfig_sizeClass(id self, SEL _cmd) {
+    (void)orig_TBIPadConfig_sizeClass;
+    return XPActiveWindowSize().width >= 675.0 ? 2 : 1;
+}
+
+static IMP orig_TBIPadConfig_sizeType = NULL;
+static NSUInteger hook_TBIPadConfig_sizeType(id self, SEL _cmd) {
+    (void)orig_TBIPadConfig_sizeType;
+    CGFloat w = XPActiveWindowSize().width;
+    if (w < 540.0) return 0;
+    if (w < 860.0) return 1;
+    return 2;
+}
+
+static IMP orig_TBIPadAdaptive_windowSize = NULL;
+static IMP orig_TBIPadAdaptive_deviceSize = NULL;
+static IMP orig_TBIPadAdaptive_isIPad = NULL;
+static IMP orig_TBIPadAdaptive_isPortrait = NULL;
+static IMP orig_TBIPadAdaptive_sizeClass = NULL;
+static IMP orig_TBIPadAdaptive_sizeType = NULL;
+
+static CGSize hook_TBIPadAdaptive_windowSize(id self, SEL _cmd) {
+    (void)orig_TBIPadAdaptive_windowSize;
+    (void)orig_TBIPadAdaptive_deviceSize;
+    return XPActiveWindowSize();
+}
+
+static BOOL hook_TBIPadAdaptive_isIPad(id self, SEL _cmd) {
+    (void)orig_TBIPadAdaptive_isIPad;
+    return YES;
+}
+
+static BOOL hook_TBIPadAdaptive_isPortrait(id self, SEL _cmd) {
+    (void)orig_TBIPadAdaptive_isPortrait;
+    CGSize s = XPActiveWindowSize();
+    return s.height >= s.width;
+}
+
+static NSUInteger hook_TBIPadAdaptive_sizeClass(id self, SEL _cmd) {
+    (void)orig_TBIPadAdaptive_sizeClass;
+    return XPActiveWindowSize().width >= 675.0 ? 2 : 1;
+}
+
+static NSUInteger hook_TBIPadAdaptive_sizeType(id self, SEL _cmd) {
+    (void)orig_TBIPadAdaptive_sizeType;
+    CGFloat w = XPActiveWindowSize().width;
+    if (w < 540.0) return 0;
+    if (w < 860.0) return 1;
+    return 2;
+}
+
+static IMP orig_FMDXIPad_windowSize = NULL;
+static IMP orig_FMDXIPad_isIPad = NULL;
+static IMP orig_FMDXIPad_isPortrait = NULL;
+static IMP orig_FMDXIPad_sizeClass = NULL;
+static IMP orig_FMDXIPad_sizeType = NULL;
+
+static CGSize hook_FMDXIPad_windowSize(id self, SEL _cmd) {
+    (void)orig_FMDXIPad_windowSize;
+    return XPActiveWindowSize();
+}
+
+static BOOL hook_FMDXIPad_isIPad(id self, SEL _cmd) {
+    (void)orig_FMDXIPad_isIPad;
+    return YES;
+}
+
+static BOOL hook_FMDXIPad_isPortrait(id self, SEL _cmd) {
+    (void)orig_FMDXIPad_isPortrait;
+    CGSize s = XPActiveWindowSize();
+    return s.height >= s.width;
+}
+
+static NSUInteger hook_FMDXIPad_sizeClass(id self, SEL _cmd) {
+    (void)orig_FMDXIPad_sizeClass;
+    return XPActiveWindowSize().width >= 675.0 ? 2 : 1;
+}
+
+static NSUInteger hook_FMDXIPad_sizeType(id self, SEL _cmd) {
+    (void)orig_FMDXIPad_sizeType;
+    CGFloat w = XPActiveWindowSize().width;
+    if (w < 540.0) return 0;
+    if (w < 860.0) return 1;
+    return 2;
+}
+
+static IMP orig_AliUI_screenWidth = NULL;
+static IMP orig_AliUI_screenHeight = NULL;
+static IMP orig_AliUI_maxHorizWidth = NULL;
+static IMP orig_AliUI_isIpad = NULL;
+static IMP orig_AliUI_enableLandscape = NULL;
+static IMP orig_AliUI_enableAutoLayout = NULL;
+
+static double hook_AliUI_screenWidth(id self, SEL _cmd) {
+    (void)orig_AliUI_screenWidth;
+    return XPActiveWindowSize().width;
+}
+
+static double hook_AliUI_screenHeight(id self, SEL _cmd) {
+    (void)orig_AliUI_screenHeight;
+    return XPActiveWindowSize().height;
+}
+
+static double hook_AliUI_maxHorizWidth(id self, SEL _cmd) {
+    (void)orig_AliUI_maxHorizWidth;
+    return XPActiveWindowSize().width;
+}
+
+static BOOL hook_AliUI_true(id self, SEL _cmd) {
+    (void)orig_AliUI_isIpad;
+    (void)orig_AliUI_enableLandscape;
+    (void)orig_AliUI_enableAutoLayout;
+    return YES;
+}
+
+static IMP orig_DXGlobal_isPadMode = NULL;
+static BOOL hook_DXGlobal_isPadMode(id self, SEL _cmd) {
+    (void)orig_DXGlobal_isPadMode;
+    return YES;
+}
+
+static IMP orig_TBDGlobal_isPadMode = NULL;
+static BOOL hook_TBDGlobal_isPadMode(id self, SEL _cmd) {
+    (void)orig_TBDGlobal_isPadMode;
+    return YES;
+}
+
+static IMP orig_TBDGlobal_screenWidth = NULL;
+static double hook_TBDGlobal_screenWidth(id self, SEL _cmd, id uuid) {
+    (void)orig_TBDGlobal_screenWidth;
+    (void)uuid;
+    return XPActiveWindowSize().width;
+}
+
+static IMP orig_TBDGlobal_screenHeight = NULL;
+static double hook_TBDGlobal_screenHeight(id self, SEL _cmd, id uuid) {
+    (void)orig_TBDGlobal_screenHeight;
+    (void)uuid;
+    return XPActiveWindowSize().height;
+}
+
+// ---------------------------------------------------------------------------
+// 6. Dynamic Multi-Column Waterfall Layouts + Home Pinch-to-Zoom Columns
+// ---------------------------------------------------------------------------
+static NSInteger gXPHomeColumnDelta = 0; // <0: pinch out (larger cards, fewer cols), >0: pinch in (more cols)
+static NSString *const kXPHomeColumnDeltaKey = @"XianyuPad.HomeColumnDelta";
+static const void *kXPPinchTargetKey = &kXPPinchTargetKey;
+static const void *kXPLastPinchDeltaKey = &kXPLastPinchDeltaKey;
+static const void *kXPPinchHUDKey = &kXPPinchHUDKey;
+static NSUInteger gXPPinchHUDGen = 0;
+
+static NSUInteger XPPinchedColumnCountForWidth(CGFloat width) {
+    NSUInteger baseCols = XPColumnCountForWidth(width);
+    NSInteger minCols = (width < 520.0) ? 1 : 2;
+    NSInteger maxCols = (width < 520.0) ? 4 : 6;
+    NSInteger target = (NSInteger)baseCols + gXPHomeColumnDelta;
+    if (target < minCols) target = minCols;
+    if (target > maxCols) target = maxCols;
+    return (NSUInteger)target;
+}
+
+static void XPShowColumnHUDInWindow(UIWindow *win, NSUInteger cols) {
+    if (!win) return;
+    UILabel *hud = objc_getAssociatedObject(win, kXPPinchHUDKey);
+    if (!hud) {
+        hud = [[UILabel alloc] init];
+        hud.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.72];
+        hud.textColor = [UIColor whiteColor];
+        hud.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
+        hud.textAlignment = NSTextAlignmentCenter;
+        hud.layer.cornerRadius = 16.0;
+        hud.layer.masksToBounds = YES;
+        hud.userInteractionEnabled = NO;
+        hud.alpha = 0.0;
+        [win addSubview:hud];
+        objc_setAssociatedObject(win, kXPPinchHUDKey, hud, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    hud.text = [NSString stringWithFormat:@"%lu 列", (unsigned long)cols];
+    hud.frame = CGRectMake(floor((win.bounds.size.width - 88.0) * 0.5),
+                           MAX(68.0, win.safeAreaInsets.top + 16.0),
+                           88.0, 32.0);
+    [win bringSubviewToFront:hud];
+    [UIView animateWithDuration:0.12 animations:^{
+        hud.alpha = 1.0;
+    }];
+    gXPPinchHUDGen++;
+    NSUInteger myGen = gXPPinchHUDGen;
+    __weak UILabel *weakHUD = hud;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.75 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UILabel *strongHUD = weakHUD;
+        if (!strongHUD || myGen != gXPPinchHUDGen) return;
+        [UIView animateWithDuration:0.25 animations:^{
+            strongHUD.alpha = 0.0;
+        }];
+    });
+}
+
+static void XPClearCachedItemSizesInAdapter(id adapter) {
+    if (!adapter) return;
+    NSArray *items = nil;
+    SEL collDataSel = NSSelectorFromString(@"collectionData");
+    if ([adapter respondsToSelector:collDataSel]) {
+        id dataObj = ((id (*)(id, SEL))objc_msgSend)(adapter, collDataSel);
+        if ([dataObj isKindOfClass:[NSArray class]]) {
+            items = dataObj;
+        }
+    }
+    if (!items && [adapter respondsToSelector:@selector(listForSection:)]) {
+        id sec0 = ((id (*)(id, SEL, NSInteger))objc_msgSend)(adapter, NSSelectorFromString(@"listForSection:"), 0);
+        if ([sec0 isKindOfClass:[NSArray class]]) {
+            items = sec0;
+        }
+    }
+    SEL setCacheSizeSel = NSSelectorFromString(@"setCacheSize:");
+    SEL setViewSizeCacheSel = NSSelectorFromString(@"setViewSizeCache:");
+    SEL setForceBindSel = NSSelectorFromString(@"setForceCellToBind:");
+    for (id comp in items) {
+        if ([comp respondsToSelector:setCacheSizeSel]) {
+            ((void (*)(id, SEL, CGSize))objc_msgSend)(comp, setCacheSizeSel, CGSizeZero);
+        }
+        if ([comp respondsToSelector:setViewSizeCacheSel]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(comp, setViewSizeCacheSel, nil);
+        }
+        if ([comp respondsToSelector:setForceBindSel]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(comp, setForceBindSel, YES);
+        }
+    }
+}
+
+static void XPRelayoutHomeCollectionView(UICollectionView *cv) {
+    if (!cv || !cv.window) return;
+    CGFloat w = cv.bounds.size.width;
+    if (w < 100.0) return;
+
+    NSUInteger cols = XPPinchedColumnCountForWidth(w);
+    objc_setAssociatedObject(cv, kXPLastPinchDeltaKey, @(gXPHomeColumnDelta), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    id delegateObj = cv.delegate;
+    id dataSourceObj = cv.dataSource;
+    SEL updateWidthSel = NSSelectorFromString(@"updateContainerWidth:");
+    SEL refreshLayoutSel = NSSelectorFromString(@"refreshForContainerLayoutChange");
+    SEL setFeedsWidthSel = NSSelectorFromString(@"setFeedsWidth:");
+    SEL setColCountSel = NSSelectorFromString(@"setColumnCount:");
+
+    id adapter = nil;
+    if ([delegateObj respondsToSelector:updateWidthSel] ||
+        [delegateObj respondsToSelector:refreshLayoutSel]) {
+        adapter = delegateObj;
+    } else if ([dataSourceObj respondsToSelector:updateWidthSel] ||
+               [dataSourceObj respondsToSelector:refreshLayoutSel]) {
+        adapter = dataSourceObj;
+    } else {
+        adapter = delegateObj ?: dataSourceObj;
+    }
+
+    UICollectionViewLayout *layout = cv.collectionViewLayout;
+    if ([layout respondsToSelector:setFeedsWidthSel]) {
+        ((void (*)(id, SEL, float))objc_msgSend)(layout, setFeedsWidthSel, (float)w);
+    }
+    if ([layout respondsToSelector:setColCountSel]) {
+        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(layout, setColCountSel, cols);
+    }
+
+    XPClearCachedItemSizesInAdapter(adapter);
+    if (adapter && [adapter respondsToSelector:updateWidthSel]) {
+        ((void (*)(id, SEL, CGFloat))objc_msgSend)(adapter, updateWidthSel, w);
+    }
+    if (adapter && [adapter respondsToSelector:refreshLayoutSel]) {
+        ((void (*)(id, SEL))objc_msgSend)(adapter, refreshLayoutSel);
+    } else {
+        [layout invalidateLayout];
+        [cv reloadData];
+    }
+    [cv setNeedsLayout];
+    [cv layoutIfNeeded];
+}
+
+@interface XPHomePinchTarget : NSObject <UIGestureRecognizerDelegate>
+@property (nonatomic, weak) UICollectionView *collectionView;
+@property (nonatomic, assign) CGFloat anchorScale;
+@end
+
+@implementation XPHomePinchTarget
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    (void)gestureRecognizer;
+    (void)otherGestureRecognizer;
+    return YES;
+}
+
+- (void)handlePinch:(UIPinchGestureRecognizer *)pinch {
+    UICollectionView *cv = self.collectionView;
+    if (!cv || !cv.window) return;
+    if (pinch.state == UIGestureRecognizerStateBegan) {
+        self.anchorScale = MAX(0.2, pinch.scale);
+        return;
+    }
+    if (pinch.state != UIGestureRecognizerStateChanged) return;
+    if (pinch.numberOfTouches < 2) return;
+
+    CGFloat w = cv.bounds.size.width;
+    if (w < 100.0) return;
+    NSUInteger baseCols = XPColumnCountForWidth(w);
+    NSInteger minCols = (w < 520.0) ? 1 : 2;
+    NSInteger maxCols = (w < 520.0) ? 4 : 6;
+    NSUInteger curCols = XPPinchedColumnCountForWidth(w);
+
+    CGFloat ratio = pinch.scale / MAX(0.2, self.anchorScale);
+    NSInteger step = 0;
+    if (ratio >= 1.18) {
+        // Pinch out (zoom in -> larger cards -> fewer columns)
+        step = -1;
+    } else if (ratio <= 0.84) {
+        // Pinch in (zoom out -> smaller cards -> more columns)
+        step = 1;
+    } else {
+        return;
+    }
+
+    self.anchorScale = MAX(0.2, pinch.scale);
+    NSInteger nextCols = (NSInteger)curCols + step;
+    if (nextCols < minCols) nextCols = minCols;
+    if (nextCols > maxCols) nextCols = maxCols;
+    if ((NSUInteger)nextCols == curCols) {
+        XPShowColumnHUDInWindow(cv.window, curCols);
+        return;
+    }
+
+    gXPHomeColumnDelta = nextCols - (NSInteger)baseCols;
+    [[NSUserDefaults standardUserDefaults] setInteger:gXPHomeColumnDelta forKey:kXPHomeColumnDeltaKey];
+
+    UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    [haptic impactOccurred];
+    XPRelayoutHomeCollectionView(cv);
+    XPShowColumnHUDInWindow(cv.window, (NSUInteger)nextCols);
+}
+@end
+
+static CGFloat XPEffectiveHomeFeedWidth(void) {
+    CGFloat w = XPActiveWindowSize().width;
+    if (NSThread.isMainThread && XPIsWideSplitWidth(w)) {
+        UIWindow *win = XPActiveKeyWindow();
+        if (win && XPHasActiveSplitSecondaryInVC(win.rootViewController)) {
+            w = XPPrimaryPaneWidthForTotalWidth(w);
+        }
+    }
+    return w;
+}
+
+static IMP orig_UIScreen_isScreenAdapterDisable = NULL;
+static BOOL hook_UIScreen_isScreenAdapterDisable(id self, SEL _cmd) {
+    (void)orig_UIScreen_isScreenAdapterDisable;
+    return NO;
+}
+
+static IMP orig_UIScreen_doubleFeedColumns = NULL;
+static NSUInteger hook_UIScreen_doubleFeedColumns(id self, SEL _cmd) {
+    (void)orig_UIScreen_doubleFeedColumns;
+    return XPPinchedColumnCountForWidth(XPEffectiveHomeFeedWidth());
+}
+
+static IMP orig_UIScreen_doubleFeedColumnsForWidth = NULL;
+static NSUInteger hook_UIScreen_doubleFeedColumnsForWidth(id self, SEL _cmd, double width) {
+    (void)orig_UIScreen_doubleFeedColumnsForWidth;
+    if (!isfinite(width) || width < 100.0) {
+        width = XPEffectiveHomeFeedWidth();
+    }
+    return XPPinchedColumnCountForWidth(width);
+}
+
+static IMP orig_HomeLayoutCfg_colForWidth = NULL;
+static NSUInteger hook_HomeLayoutCfg_colForWidth(id self, SEL _cmd, double width) {
+    (void)orig_HomeLayoutCfg_colForWidth;
+    if (width < 100.0) width = XPEffectiveHomeFeedWidth();
+    return XPPinchedColumnCountForWidth(width);
+}
+
+static IMP orig_HomeLayoutCfg_col = NULL;
+static NSUInteger hook_HomeLayoutCfg_col(id self, SEL _cmd) {
+    (void)orig_HomeLayoutCfg_col;
+    return XPPinchedColumnCountForWidth(XPEffectiveHomeFeedWidth());
+}
+
+static IMP orig_HomeLayoutCfg_dxCardWidth = NULL;
+static double hook_HomeLayoutCfg_dxCardWidth(id self, SEL _cmd, id engine) {
+    (void)orig_HomeLayoutCfg_dxCardWidth;
+    (void)engine;
+    CGFloat w = XPEffectiveHomeFeedWidth();
+    NSUInteger cols = XPPinchedColumnCountForWidth(w);
+    double pad = 12.0;
+    double gap = 9.0;
+    return floor((w - pad * 2.0 - gap * (cols - 1)) / (double)cols);
+}
+
+static IMP orig_HomeLayoutCfg_dxNewCardWidth = NULL;
+static double hook_HomeLayoutCfg_dxNewCardWidth(id self, SEL _cmd, id engine) {
+    (void)orig_HomeLayoutCfg_dxNewCardWidth;
+    (void)engine;
+    CGFloat w = XPEffectiveHomeFeedWidth();
+    NSUInteger cols = XPPinchedColumnCountForWidth(w);
+    double pad = 12.0;
+    double gap = 9.0;
+    return floor((w - pad * 2.0 - gap * (cols - 1)) / (double)cols);
+}
+
+static IMP orig_FY26Inner_colCountForWidth = NULL;
+static NSInteger hook_FY26Inner_colCountForWidth(id self, SEL _cmd, double width) {
+    (void)orig_FY26Inner_colCountForWidth;
+    if (!isfinite(width) || width < 100.0) width = XPEffectiveHomeFeedWidth();
+    return (NSInteger)XPPinchedColumnCountForWidth(width);
+}
+
+static IMP orig_FMHomeLayout_prepare = NULL;
+static void hook_FMHomeLayout_prepare(UICollectionViewLayout *self, SEL _cmd) {
+    CGFloat w = self.collectionView ? self.collectionView.bounds.size.width : 0.0;
+    if (w > 100.0) {
+        NSInteger curCols = 2;
+        if ([self respondsToSelector:@selector(columnCount)]) {
+            curCols = ((NSInteger (*)(id, SEL))objc_msgSend)(self, @selector(columnCount));
+        }
+        if (curCols >= 1) {
+            NSUInteger cols = XPPinchedColumnCountForWidth(w);
+            if ([self respondsToSelector:@selector(setFeedsWidth:)]) {
+                ((void (*)(id, SEL, float))objc_msgSend)(self, @selector(setFeedsWidth:), (float)w);
+            }
+            if ([self respondsToSelector:@selector(setColumnCount:)]) {
+                ((void (*)(id, SEL, NSUInteger))objc_msgSend)(self, @selector(setColumnCount:), cols);
+            }
+        }
+    }
+    ((void (*)(id, SEL))orig_FMHomeLayout_prepare)(self, _cmd);
+}
+
+static IMP orig_DXWaterfall_prepare = NULL;
+static void hook_DXWaterfall_prepare(UICollectionViewLayout *self, SEL _cmd) {
+    CGFloat w = self.collectionView ? self.collectionView.bounds.size.width : 0.0;
+    if (w > 100.0 && [self respondsToSelector:@selector(columnCount)]) {
+        int curCols = ((int (*)(id, SEL))objc_msgSend)(self, @selector(columnCount));
+        if (curCols >= 1) {
+            int newCols = (int)XPPinchedColumnCountForWidth(w);
+            if ([self respondsToSelector:@selector(setColumnCount:)]) {
+                ((void (*)(id, SEL, int))objc_msgSend)(self, @selector(setColumnCount:), newCols);
+            }
+            if ([self respondsToSelector:@selector(setRecyclerWidth:)]) {
+                ((void (*)(id, SEL, double))objc_msgSend)(self, @selector(setRecyclerWidth:), (double)w);
+            }
+        }
+    }
+    ((void (*)(id, SEL))orig_DXWaterfall_prepare)(self, _cmd);
+}
+
+static IMP orig_DXWaterfall_shouldInvalidate = NULL;
+static BOOL hook_DXWaterfall_shouldInvalidate(UICollectionViewLayout *self, SEL _cmd, CGRect newBounds) {
+    if (self.collectionView && fabs(newBounds.size.width - self.collectionView.bounds.size.width) > 1.0) {
+        return YES;
+    }
+    return ((BOOL (*)(id, SEL, CGRect))orig_DXWaterfall_shouldInvalidate)(self, _cmd, newBounds);
+}
+
+static IMP orig_NCWaterfall_numCols = NULL;
+static NSInteger hook_NCWaterfall_numCols(UICollectionViewLayout *self, SEL _cmd) {
+    NSInteger origCols = ((NSInteger (*)(id, SEL))orig_NCWaterfall_numCols)(self, _cmd);
+    CGFloat w = self.collectionView ? self.collectionView.bounds.size.width : 0.0;
+    if (origCols >= 1 && w > 100.0) {
+        return (NSInteger)XPPinchedColumnCountForWidth(w);
+    }
+    return origCols;
+}
+
+static IMP orig_NCWaterfall_shouldInvalidate = NULL;
+static BOOL hook_NCWaterfall_shouldInvalidate(UICollectionViewLayout *self, SEL _cmd, CGRect newBounds) {
+    if (self.collectionView && fabs(newBounds.size.width - self.collectionView.bounds.size.width) > 1.0) {
+        return YES;
+    }
+    return ((BOOL (*)(id, SEL, CGRect))orig_NCWaterfall_shouldInvalidate)(self, _cmd, newBounds);
+}
+
+static IMP orig_XSWaterfall_prepare = NULL;
+static void hook_XSWaterfall_prepare(UICollectionViewLayout *self, SEL _cmd) {
+    CGFloat w = self.collectionView ? self.collectionView.bounds.size.width : 0.0;
+    if (w > 100.0 && [self respondsToSelector:@selector(columnCount)]) {
+        NSInteger curCols = ((NSInteger (*)(id, SEL))objc_msgSend)(self, @selector(columnCount));
+        if (curCols >= 1 && [self respondsToSelector:@selector(setColumnCount:)]) {
+            ((void (*)(id, SEL, NSInteger))objc_msgSend)(self, @selector(setColumnCount:), (NSInteger)XPPinchedColumnCountForWidth(w));
+        }
+    }
+    ((void (*)(id, SEL))orig_XSWaterfall_prepare)(self, _cmd);
+}
+
+static IMP orig_XSWaterfall_colForSection = NULL;
+static NSInteger hook_XSWaterfall_colForSection(UICollectionViewLayout *self, SEL _cmd, NSInteger section) {
+    NSInteger origCols = ((NSInteger (*)(id, SEL, NSInteger))orig_XSWaterfall_colForSection)(self, _cmd, section);
+    CGFloat w = self.collectionView ? self.collectionView.bounds.size.width : 0.0;
+    if (origCols >= 1 && w > 100.0) {
+        return (NSInteger)XPPinchedColumnCountForWidth(w);
+    }
+    return origCols;
+}
+
+static IMP orig_XSWaterfall_shouldInvalidate = NULL;
+static BOOL hook_XSWaterfall_shouldInvalidate(UICollectionViewLayout *self, SEL _cmd, CGRect newBounds) {
+    if (self.collectionView && fabs(newBounds.size.width - self.collectionView.bounds.size.width) > 1.0) {
+        return YES;
+    }
+    return ((BOOL (*)(id, SEL, CGRect))orig_XSWaterfall_shouldInvalidate)(self, _cmd, newBounds);
+}
+
+static IMP orig_MainSearch_colCount = NULL;
+static NSInteger hook_MainSearch_colCount(id self, SEL _cmd, UICollectionView *cv, id layout, NSInteger section) {
+    NSInteger origCols = ((NSInteger (*)(id, SEL, id, id, NSInteger))orig_MainSearch_colCount)(self, _cmd, cv, layout, section);
+    CGFloat w = cv ? cv.bounds.size.width : XPActiveWindowSize().width;
+    if (origCols >= 1 && w > 100.0) {
+        return (NSInteger)XPPinchedColumnCountForWidth(w);
+    }
+    return origCols;
+}
+
+static const void *kXPAccountDXFlagKey = &kXPAccountDXFlagKey;
+static const void *kXPAccountCanvasFlagKey = &kXPAccountCanvasFlagKey;
+static const void *kXPAccountStyledCellKey = &kXPAccountStyledCellKey;
+
+static void XPApplyAccountCollectionBackground(UICollectionView *cv, BOOL wide) {
+    if (!cv) return;
+    NSNumber *prev = objc_getAssociatedObject(cv, kXPAccountCanvasFlagKey);
+    if (prev && prev.boolValue == wide) return;
+    objc_setAssociatedObject(cv, kXPAccountCanvasFlagKey, @(wide), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (wide) {
+        if (@available(iOS 13.0, *)) {
+            cv.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+                return tc.userInterfaceStyle == UIUserInterfaceStyleDark
+                    ? [UIColor systemGroupedBackgroundColor]
+                    : [UIColor colorWithRed:0.961 green:0.965 blue:0.973 alpha:1.0];
+            }];
+        } else {
+            cv.backgroundColor = [UIColor colorWithRed:0.961 green:0.965 blue:0.973 alpha:1.0];
+        }
+    } else {
+        cv.backgroundColor = nil;
+    }
+}
+
+static IMP orig_UICollectionView_layoutSubviews = NULL;
+static void hook_UICollectionView_layoutSubviews(UICollectionView *self, SEL _cmd) {
+    ((void (*)(id, SEL))orig_UICollectionView_layoutSubviews)(self, _cmd);
+    NSString *clsName = NSStringFromClass([self class]);
+    NSString *layoutName = NSStringFromClass([self.collectionViewLayout class]);
+    BOOL isHomeFeedCV = [layoutName isEqualToString:@"FMHomeTabPageLayout"] ||
+                        [layoutName containsString:@"FY26MarketFeedLayout"] ||
+                        [clsName containsString:@"HomeTabNative"] ||
+                        [clsName containsString:@"FY26HomeInnerPageFeeds"];
+    BOOL isWaterfall = isHomeFeedCV ||
+                       [layoutName containsString:@"Waterfall"] ||
+                       [clsName containsString:@"FMHome"] ||
+                       [clsName containsString:@"Search"];
+
+    if (isHomeFeedCV && !objc_getAssociatedObject(self, kXPPinchTargetKey)) {
+        XPHomePinchTarget *target = [[XPHomePinchTarget alloc] init];
+        target.collectionView = self;
+        target.anchorScale = 1.0;
+        UIPinchGestureRecognizer *pinch = [[UIPinchGestureRecognizer alloc] initWithTarget:target action:@selector(handlePinch:)];
+        pinch.cancelsTouchesInView = NO;
+        pinch.delegate = target;
+        [self addGestureRecognizer:pinch];
+        objc_setAssociatedObject(self, kXPPinchTargetKey, target, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(self, kXPLastPinchDeltaKey, @(gXPHomeColumnDelta), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+
+    if (isWaterfall) {
+        if (XPIsAccountSPNContainerView(self.delegate) && self.bounds.size.width > 100.0) {
+            XPApplyAccountCollectionBackground(self, self.bounds.size.width > 820.0);
+        }
+        CGFloat w = self.bounds.size.width;
+        if (w > 100.0) {
+            NSNumber *prev = objc_getAssociatedObject(self, kXPLastCollectionWidthKey);
+            NSNumber *prevDelta = objc_getAssociatedObject(self, kXPLastPinchDeltaKey);
+            BOOL widthChanged = prev && fabs(prev.doubleValue - w) > 1.0;
+            BOOL deltaChanged = isHomeFeedCV && prevDelta && (prevDelta.integerValue != gXPHomeColumnDelta);
+            if (!prev) {
+                objc_setAssociatedObject(self, kXPLastCollectionWidthKey, @(w), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            if (widthChanged || deltaChanged) {
+                objc_setAssociatedObject(self, kXPLastCollectionWidthKey, @(w), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(self, kXPLastPinchDeltaKey, @(gXPHomeColumnDelta), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                // Defer layout invalidation to next runloop pass so we never re-dirty inside layoutSubviews.
+                __weak UICollectionView *weakCV = self;
+                BOOL useHomeRelayout = isHomeFeedCV;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    UICollectionView *cv = weakCV;
+                    if (!cv || !cv.window) return;
+                    if (useHomeRelayout) {
+                        XPRelayoutHomeCollectionView(cv);
+                    } else {
+                        [cv.collectionViewLayout invalidateLayout];
+                        [cv setNeedsLayout];
+                    }
+                });
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Standalone Flutter Style 1: Centered 600pt MaxWidth clamping
+// ---------------------------------------------------------------------------
+static BOOL XPShouldClampFlutterVC(UIViewController *vc) {
+    if (!vc) return NO;
+    NSString *clsName = NSStringFromClass([vc class]);
+    NSArray<NSString *> *excluded = @[
+        @"Home", @"Search", @"Detail", @"LocalCity", @"Overlay",
+        @"PCFlutter", @"FY26", @"Splash", @"Reward", @"Ad",
+        @"Policy", @"Privacy", @"Launch"
+    ];
+    for (NSString *kw in excluded) {
+        if ([clsName containsString:kw]) return NO;
+    }
+    SEL viewOpaqueSel = NSSelectorFromString(@"isViewOpaque");
+    if ([vc respondsToSelector:viewOpaqueSel]) {
+        BOOL isOpaque = ((BOOL (*)(id, SEL))objc_msgSend)(vc, viewOpaqueSel);
+        if (!isOpaque) return NO;
+    } else if ([vc respondsToSelector:@selector(opaque)]) {
+        BOOL isOpaque = ((BOOL (*)(id, SEL))objc_msgSend)(vc, @selector(opaque));
+        if (!isOpaque) return NO;
+    }
+    UIViewController *p = vc.parentViewController;
+    while (p) {
+        if ([NSStringFromClass([p class]) isEqualToString:@"FMSplitHostViewController"]) {
+            if (p.isViewLoaded && p.view.bounds.size.width >= 860.0) {
+                if ([p respondsToSelector:@selector(visiblePanes)]) {
+                    NSArray *panes = ((id (*)(id, SEL))objc_msgSend)(p, @selector(visiblePanes));
+                    if (panes.count > 1) return NO;
+                }
+                if (XPHasActiveSplitSecondaryInVC(p)) {
+                    return NO;
+                }
+            }
+        }
+        p = p.parentViewController;
+    }
+    return YES;
+}
+
+static const void *kXPFlutterClampSupWKey = &kXPFlutterClampSupWKey;
+static const void *kXPFlutterClampCountKey = &kXPFlutterClampCountKey;
+static _Thread_local BOOL gXPInFlutterClamp = NO;
+
+static void XPUpdateFlutterHairlineBorders(UIView *view, BOOL show) {
+    UIView *leftLine = objc_getAssociatedObject(view, kXPLeftBorderKey);
+    UIView *rightLine = objc_getAssociatedObject(view, kXPRightBorderKey);
+    if (!objc_getAssociatedObject(view, kXPBordersAddedKey)) {
+        if (!show) return;
+        leftLine = [[UIView alloc] init];
+        rightLine = [[UIView alloc] init];
+        UIColor *sepColor = [UIColor separatorColor];
+        leftLine.backgroundColor = sepColor;
+        rightLine.backgroundColor = sepColor;
+        leftLine.autoresizingMask = UIViewAutoresizingFlexibleHeight | UIViewAutoresizingFlexibleRightMargin;
+        rightLine.autoresizingMask = UIViewAutoresizingFlexibleHeight | UIViewAutoresizingFlexibleLeftMargin;
+        [view addSubview:leftLine];
+        [view addSubview:rightLine];
+        objc_setAssociatedObject(view, kXPLeftBorderKey, leftLine, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(view, kXPRightBorderKey, rightLine, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(view, kXPBordersAddedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (leftLine.hidden != !show) leftLine.hidden = !show;
+    if (rightLine.hidden != !show) rightLine.hidden = !show;
+    if (show) {
+        CGFloat px = 1.0 / MAX(1.0, view.window ? view.window.screen.scale : 2.0);
+        CGRect lf = CGRectMake(0.0, 0.0, px, view.bounds.size.height);
+        CGRect rf = CGRectMake(view.bounds.size.width - px, 0.0, px, view.bounds.size.height);
+        if (!CGRectEqualToRect(leftLine.frame, lf)) leftLine.frame = lf;
+        if (!CGRectEqualToRect(rightLine.frame, rf)) rightLine.frame = rf;
+        if (view.subviews.lastObject != rightLine) {
+            [view bringSubviewToFront:leftLine];
+            [view bringSubviewToFront:rightLine];
+        }
+    }
+}
+
+static void XPApplyFlutterCenteredClamp(UIViewController *vc) {
+    if (gXPInFlutterClamp || !vc.isViewLoaded || !vc.view.window || !vc.view.superview) return;
+    if (XPIsPrivacyShowingNow()) return;
+
+    CGRect supBounds = vc.view.superview.bounds;
+    if (supBounds.size.width < 100.0 || supBounds.size.height < 100.0) return;
+
+    // Guard against parent layout fighting vc.view.frame in the same width state
+    NSNumber *lastSupW = objc_getAssociatedObject(vc, kXPFlutterClampSupWKey);
+    NSNumber *cntNum = objc_getAssociatedObject(vc, kXPFlutterClampCountKey);
+    NSInteger cnt = (lastSupW && fabs(lastSupW.doubleValue - supBounds.size.width) <= 1.0) ? (cntNum.integerValue + 1) : 1;
+    objc_setAssociatedObject(vc, kXPFlutterClampSupWKey, @(supBounds.size.width), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(vc, kXPFlutterClampCountKey, @(cnt), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (cnt > 6) return;
+
+    gXPInFlutterClamp = YES;
+    if (XPShouldClampFlutterVC(vc) && supBounds.size.width > 640.0) {
+        CGFloat targetW = 600.0;
+        CGFloat x = floor((supBounds.size.width - targetW) * 0.5);
+        CGRect targetFrame = CGRectMake(x, 0.0, targetW, supBounds.size.height);
+        vc.view.autoresizingMask = UIViewAutoresizingFlexibleHeight | UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
+        if (!CGRectEqualToRect(vc.view.frame, targetFrame)) {
+            vc.view.frame = targetFrame;
+        }
+        vc.view.superview.backgroundColor = [UIColor systemGroupedBackgroundColor];
+        if (vc.navigationController && vc.navigationController.view) {
+            vc.navigationController.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+        }
+        XPUpdateFlutterHairlineBorders(vc.view, YES);
+    } else {
+        if (fabs(vc.view.frame.size.width - supBounds.size.width) > 1.0 &&
+            XPShouldClampFlutterVC(vc)) {
+            vc.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            vc.view.frame = supBounds;
+        }
+        XPUpdateFlutterHairlineBorders(vc.view, NO);
+    }
+    gXPInFlutterClamp = NO;
+}
+
+static IMP orig_FlutterVC_viewDidLayout = NULL;
+static void hook_FlutterVC_viewDidLayout(UIViewController *self, SEL _cmd) {
+    XPApplyFlutterCenteredClamp(self);
+    ((void (*)(id, SEL))orig_FlutterVC_viewDidLayout)(self, _cmd);
+}
+
+// ---------------------------------------------------------------------------
+// 8. "我的" Centered iPad Card Flow (~760pt Top Cards + Full-Width Waterfall)
+// ---------------------------------------------------------------------------
+BOOL XPIsAccountSPNContainerView(id view) {
+    if (![view isKindOfClass:[UIView class]]) return NO;
+    UIView *v = (UIView *)view;
+    for (int i = 0; i < 10 && v; i++) {
+        NSString *clsName = NSStringFromClass([v class]);
+        if ([clsName containsString:@"XAccountView"]) {
+            return YES;
+        }
+        v = v.superview;
+    }
+    UIResponder *r = ((UIView *)view).nextResponder;
+    for (int i = 0; i < 8 && r; i++) {
+        NSString *clsName = NSStringFromClass([r class]);
+        if ([clsName containsString:@"XAccountViewController"]) {
+            return YES;
+        }
+        r = r.nextResponder;
+    }
+    return NO;
+}
+
+UIEdgeInsets XPAdjustedAccountSPNInset(id container, UICollectionView *cv, NSInteger section, UIEdgeInsets origInset) {
+    (void)container;
+    CGFloat containerW = (cv && cv.bounds.size.width > 100.0) ? cv.bounds.size.width : XPActiveWindowSize().width;
+    XPApplyAccountCollectionBackground(cv, containerW > 820.0);
+    if (section != 0 || containerW <= 820.0) {
+        return origInset;
+    }
+    CGFloat targetW = XPAccountCenteredCardWidth(containerW);
+    CGFloat side = floor((containerW - targetW) * 0.5);
+    if (side < 24.0) side = 24.0;
+    return UIEdgeInsetsMake(MAX(origInset.top, 12.0), side, MAX(origInset.bottom, 12.0), side);
+}
+
+CGSize XPAdjustedAccountSPNItemSize(id container, UICollectionView *cv, NSIndexPath *ip, CGSize origSize) {
+    (void)container;
+    if (!ip || ip.section != 0 || origSize.width <= 0.0 || origSize.height <= 0.0) {
+        return origSize;
+    }
+    CGFloat containerW = (cv && cv.bounds.size.width > 100.0) ? cv.bounds.size.width : XPActiveWindowSize().width;
+    if (containerW <= 820.0) {
+        return origSize;
+    }
+    CGFloat targetW = XPAccountCenteredCardWidth(containerW);
+    CGFloat side = floor((containerW - targetW) * 0.5);
+    if (side < 24.0) side = 24.0;
+    CGFloat itemW = MAX(200.0, containerW - 2.0 * side);
+    return CGSizeMake(itemW, origSize.height);
+}
+
+static BOOL XPViewIsTopUserInfoCell(UIView *view, int depth) {
+    if (!view || depth > 4) return NO;
+    NSString *clsName = NSStringFromClass([view class]);
+    if ([clsName containsString:@"TopUserInfo"] || [clsName containsString:@"UserAvatar"]) {
+        return YES;
+    }
+    for (UIView *sub in view.subviews) {
+        if (XPViewIsTopUserInfoCell(sub, depth + 1)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+void XPStyleAccountSPNCell(id container, UICollectionView *cv, UICollectionViewCell *cell, NSIndexPath *ip) {
+    (void)container;
+    if (!cell) return;
+    CGFloat containerW = (cv && cv.bounds.size.width > 100.0) ? cv.bounds.size.width : XPActiveWindowSize().width;
+    if (ip && ip.section == 0 && containerW > 820.0) {
+        XPApplyAccountCollectionBackground(cv, YES);
+        objc_setAssociatedObject(cell, kXPAccountStyledCellKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        cell.layer.cornerRadius = 16.0;
+        cell.clipsToBounds = YES;
+        cell.contentView.layer.cornerRadius = 16.0;
+        cell.contentView.clipsToBounds = YES;
+        BOOL isTopInfo = [cell.reuseIdentifier containsString:@"TopUserInfo"] ||
+                         [cell.reuseIdentifier containsString:@"UserAvatar"] ||
+                         XPViewIsTopUserInfoCell(cell.contentView, 0);
+        if (isTopInfo) {
+            if (@available(iOS 13.0, *)) {
+                cell.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+                    return tc.userInterfaceStyle == UIUserInterfaceStyleDark
+                        ? [UIColor secondarySystemGroupedBackgroundColor]
+                        : [UIColor whiteColor];
+                }];
+            } else {
+                cell.backgroundColor = [UIColor whiteColor];
+            }
+        } else {
+            cell.backgroundColor = [UIColor clearColor];
+        }
+    } else if ([objc_getAssociatedObject(cell, kXPAccountStyledCellKey) boolValue]) {
+        objc_setAssociatedObject(cell, kXPAccountStyledCellKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        cell.layer.cornerRadius = 0.0;
+        cell.clipsToBounds = NO;
+        cell.backgroundColor = nil;
+        cell.contentView.layer.cornerRadius = 0.0;
+        cell.contentView.clipsToBounds = NO;
+    }
+}
+
+static BOOL XPIsAccountPrimaryDXEngine(id engine) {
+    if (!engine) return NO;
+    NSNumber *cached = objc_getAssociatedObject(engine, kXPAccountDXFlagKey);
+    if (cached) return cached.boolValue;
+
+    NSString *biz = nil;
+    SEL bizSel = NSSelectorFromString(@"bizType");
+    SEL cfgSel = NSSelectorFromString(@"config");
+    if ([engine respondsToSelector:bizSel]) {
+        id val = ((id (*)(id, SEL))objc_msgSend)(engine, bizSel);
+        if ([val isKindOfClass:[NSString class]]) biz = (NSString *)val;
+    }
+    if (!biz && [engine respondsToSelector:cfgSel]) {
+        id cfg = ((id (*)(id, SEL))objc_msgSend)(engine, cfgSel);
+        if (cfg && [cfg respondsToSelector:bizSel]) {
+            id val = ((id (*)(id, SEL))objc_msgSend)(cfg, bizSel);
+            if ([val isKindOfClass:[NSString class]]) biz = (NSString *)val;
+        }
+    }
+    BOOL isAcct = [biz isEqualToString:@"xAccount"];
+    if (biz.length > 0) {
+        objc_setAssociatedObject(engine, kXPAccountDXFlagKey, @(isAcct), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return isAcct;
+}
+
+static int XPClampAccountWidthSpec(id engine, int widthSpec) {
+    if (!XPIsAccountPrimaryDXEngine(engine)) return widthSpec;
+    uint32_t u = (uint32_t)widthSpec;
+    uint32_t mode = u & 0xC0000000u;
+    uint32_t val  = u & 0x3FFFFFFFu;
+    if (val == 0) return widthSpec;
+
+    CGFloat activeW = XPActiveWindowSize().width;
+    if (activeW <= 820.0) return widthSpec;
+
+    CGFloat targetW = XPAccountCenteredCardWidth(activeW);
+    CGFloat mul = 1.0;
+    if ((CGFloat)val > activeW * 2.4) {
+        mul = 3.0;
+    } else if ((CGFloat)val > activeW * 1.45) {
+        mul = 2.0;
+    }
+    uint32_t maxVal = (uint32_t)lround(targetW * mul);
+    if (val > maxVal) {
+        return (int)(mode | (maxVal & 0x3FFFFFFFu));
+    }
+    return widthSpec;
+}
+
+static IMP orig_DXEngine_initWithConfig = NULL;
+static id hook_DXEngine_initWithConfig(id self, SEL _cmd, id config) {
+    id engine = ((id (*)(id, SEL, id))orig_DXEngine_initWithConfig)(self, _cmd, config);
+    SEL bizSel = NSSelectorFromString(@"bizType");
+    if (engine && config && [config respondsToSelector:bizSel]) {
+        id val = ((id (*)(id, SEL))objc_msgSend)(config, bizSel);
+        if ([val isKindOfClass:[NSString class]]) {
+            BOOL isAcct = [(NSString *)val isEqualToString:@"xAccount"];
+            objc_setAssociatedObject(engine, kXPAccountDXFlagKey, @(isAcct), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+    return engine;
+}
+
+static IMP orig_DXEngine_setScreenSize = NULL;
+static void hook_DXEngine_setScreenSize(id self, SEL _cmd, CGSize size) {
+    if (XPIsAccountPrimaryDXEngine(self) && size.width > 820.0) {
+        size.width = XPAccountCenteredCardWidth(size.width);
+    }
+    ((void (*)(id, SEL, CGSize))orig_DXEngine_setScreenSize)(self, _cmd, size);
+}
+
+static IMP orig_DXEngine_screenSize = NULL;
+static CGSize hook_DXEngine_screenSize(id self, SEL _cmd) {
+    CGSize s = ((CGSize (*)(id, SEL))orig_DXEngine_screenSize)(self, _cmd);
+    if (XPIsAccountPrimaryDXEngine(self) && s.width > 820.0) {
+        s.width = XPAccountCenteredCardWidth(s.width);
+    }
+    return s;
+}
+
+static IMP orig_DXEngine_screenRatio = NULL;
+static CGFloat hook_DXEngine_screenRatio(id self, SEL _cmd) {
+    CGFloat r = ((CGFloat (*)(id, SEL))orig_DXEngine_screenRatio)(self, _cmd);
+    if (XPIsAccountPrimaryDXEngine(self) && r > (820.0 / 375.0)) {
+        CGFloat approxW = r * 375.0;
+        return XPAccountCenteredCardWidth(approxW) / 375.0;
+    }
+    return r;
+}
+
+static IMP orig_DXEngine_sizeForTpl = NULL;
+static CGSize hook_DXEngine_sizeForTpl(id self, SEL _cmd, id tpl, id data, int widthSpec, int heightSpec, id ctx, id ip, id opts) {
+    int clamped = XPClampAccountWidthSpec(self, widthSpec);
+    return ((CGSize (*)(id, SEL, id, id, int, int, id, id, id))orig_DXEngine_sizeForTpl)(self, _cmd, tpl, data, clamped, heightSpec, ctx, ip, opts);
+}
+
+static IMP orig_DXEngine_renderTpl = NULL;
+static UIView *hook_DXEngine_renderTpl(id self, SEL _cmd, id tpl, id data, UIView *rootView, int widthSpec, int heightSpec, id ctx, id ip, id opts) {
+    int clamped = XPClampAccountWidthSpec(self, widthSpec);
+    return ((UIView *(*)(id, SEL, id, id, id, int, int, id, id, id))orig_DXEngine_renderTpl)(self, _cmd, tpl, data, rootView, clamped, heightSpec, ctx, ip, opts);
+}
+
+static IMP orig_DXEngine_prefetchTpl = NULL;
+static void hook_DXEngine_prefetchTpl(id self, SEL _cmd, id tpl, id data, int widthSpec, int heightSpec, id ctx, id ip) {
+    int clamped = XPClampAccountWidthSpec(self, widthSpec);
+    ((void (*)(id, SEL, id, id, int, int, id, id))orig_DXEngine_prefetchTpl)(self, _cmd, tpl, data, clamped, heightSpec, ctx, ip);
+}
+
+// ---------------------------------------------------------------------------
+// Hook Installer
+// ---------------------------------------------------------------------------
+void XPInstallStageManagerLayoutHooks(void) {
+    NSInteger savedDelta = [[NSUserDefaults standardUserDefaults] integerForKey:kXPHomeColumnDeltaKey];
+    if (savedDelta >= -4 && savedDelta <= 4) {
+        gXPHomeColumnDelta = savedDelta;
+    }
+
+    // 1. Contextual UIScreen bounds
+    XPHookInstance([UIScreen class], @selector(bounds), (IMP)hook_UIScreen_bounds, &orig_UIScreen_bounds);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wundeclared-selector"
+    XPHookInstance([UIScreen class], @selector(applicationFrame), (IMP)hook_UIScreen_appFrame, &orig_UIScreen_appFrame);
+    XPHookClass([UIScreen class], NSSelectorFromString(@"isScreenAdapterDisable"), (IMP)hook_UIScreen_isScreenAdapterDisable, &orig_UIScreen_isScreenAdapterDisable);
+    XPHookClass([UIScreen class], NSSelectorFromString(@"fm_doubleFeedColumns"), (IMP)hook_UIScreen_doubleFeedColumns, &orig_UIScreen_doubleFeedColumns);
+    XPHookClass([UIScreen class], NSSelectorFromString(@"fm_doubleFeedColumnsForWidth:"), (IMP)hook_UIScreen_doubleFeedColumnsForWidth, &orig_UIScreen_doubleFeedColumnsForWidth);
+#pragma clang diagnostic pop
+
+    // 2. FMAppDelegate (launch breadcrumbs) + FMSceneDelegate
+    Class fmAppDel = objc_getClass("FMAppDelegate");
+    XPHookInstance(fmAppDel, @selector(application:didFinishLaunchingWithOptions:), (IMP)hook_FMAppDelegate_didFinish, &orig_FMAppDelegate_didFinish);
+    XPHookInstance(fmAppDel, NSSelectorFromString(@"fmSafeModeApplication:didFinishLaunchingWithOptions:"), (IMP)hook_FMAppDelegate_safeDidFinish, &orig_FMAppDelegate_safeDidFinish);
+    XPHookInstance(fmAppDel, NSSelectorFromString(@"dealSafeModelWithAPPlication:didFinishLaunchingWithOptions:"), (IMP)hook_FMAppDelegate_dealSafe, &orig_FMAppDelegate_dealSafe);
+
+    Class fmSceneCls = objc_getClass("FMSceneDelegate");
+    XPHookInstance(fmSceneCls, @selector(scene:willConnectToSession:options:), (IMP)hook_FMSceneDelegate_willConnect, &orig_FMSceneDelegate_willConnect);
+    XPHookInstance(fmSceneCls, @selector(windowScene:didUpdateCoordinateSpace:interfaceOrientation:traitCollection:), (IMP)hook_FMSceneDelegate_didUpdateCoord, &orig_FMSceneDelegate_didUpdateCoord);
+    XPHookInstance(fmSceneCls, @selector(windowScene:didUpdateEffectiveGeometry:), (IMP)hook_FMSceneDelegate_didUpdateGeom, &orig_FMSceneDelegate_didUpdateGeom);
+    XPHookInstance(fmSceneCls, @selector(supportedInterfaceOrientationsForWindowScene:), (IMP)hook_FMSceneDelegate_orientations, &orig_FMSceneDelegate_orientations);
+
+    // 3. FMViewUtils + FMiOSVersion + FMRootViewController
+    Class fmIOSVer = objc_getClass("FMiOSVersion");
+    XPHookClass(fmIOSVer, NSSelectorFromString(@"is_iPAD"), (IMP)hook_FMiOSVersion_isIPad, &orig_FMiOSVersion_isIPad);
+
+    Class fmViewUtils = objc_getClass("FMViewUtils");
+    XPHookClass(fmViewUtils, NSSelectorFromString(@"isFoldableDevice"), (IMP)hook_FMViewUtils_isFoldable, &orig_FMViewUtils_isFoldable);
+    XPHookClass(fmViewUtils, NSSelectorFromString(@"foldPostureForView:"), (IMP)hook_FMViewUtils_foldPosture, &orig_FMViewUtils_foldPosture);
+
+    Class fmRoot = objc_getClass("FMRootViewController");
+    XPHookInstance(fmRoot, @selector(init), (IMP)hook_FMRoot_init, &orig_FMRoot_init);
+    XPHookInstance(fmRoot, @selector(loadView), (IMP)hook_FMRoot_loadView, &orig_FMRoot_loadView);
+    XPHookInstance(fmRoot, @selector(viewWillLayoutSubviews), (IMP)hook_FMRoot_viewWillLayout, &orig_FMRoot_viewWillLayout);
+    XPHookInstance(fmRoot, @selector(viewDidAppear:), (IMP)hook_FMRoot_viewDidAppear, &orig_FMRoot_viewDidAppear);
+    XPHookInstance(fmRoot, NSSelectorFromString(@"loadTabBarViewControllers"), (IMP)hook_FMRoot_loadTabs, &orig_FMRoot_loadTabs);
+    XPHookInstance(fmRoot, @selector(viewWillTransitionToSize:withTransitionCoordinator:), (IMP)hook_FMRoot_willTransition, &orig_FMRoot_willTransition);
+
+    // 4. FMSplitHostViewController & FMSplitRouteRule
+    Class fmSplit = objc_getClass("FMSplitHostViewController");
+    XPHookInstance(fmSplit, NSSelectorFromString(@"resolvePrimaryFrame:secondaryFrame:"), (IMP)hook_FMSplit_resolvePrimarySecondary, &orig_FMSplit_resolvePrimarySecondary);
+    XPHookInstance(fmSplit, NSSelectorFromString(@"preferredPrimaryWidthFraction"), (IMP)hook_FMSplit_preferredFraction, &orig_FMSplit_preferredFraction);
+    XPHookInstance(fmSplit, NSSelectorFromString(@"minimumPrimaryWidth"), (IMP)hook_FMSplit_minPrimaryWidth, &orig_FMSplit_minPrimaryWidth);
+    XPHookInstance(fmSplit, NSSelectorFromString(@"configurePrimaryWidthFraction:showsTargetWhenSinglePage:reservesTargetHeaderTopInset:"), (IMP)hook_FMSplit_configureFraction, &orig_FMSplit_configureFraction);
+    XPHookInstance(fmSplit, @selector(supportedInterfaceOrientations), (IMP)hook_FMSplit_orientations, &orig_FMSplit_orientations);
+
+    Class fmSplitRule = objc_getClass("FMSplitRouteRule");
+    XPHookInstance(fmSplitRule, NSSelectorFromString(@"preferredPrimaryWidthFraction"), (IMP)hook_FMSplitRule_preferredFraction, &orig_FMSplitRule_preferredFraction);
+    XPHookInstance(fmSplitRule, NSSelectorFromString(@"setPreferredPrimaryWidthFraction:"), (IMP)hook_FMSplitRule_setPreferredFraction, &orig_FMSplitRule_setPreferredFraction);
+
+    // 5. Window Metric Providers
+    Class tbPadCfg = objc_getClass("TBIPadConfig");
+    XPHookInstance(tbPadCfg, NSSelectorFromString(@"windowSize"), (IMP)hook_TBIPadConfig_windowSize, &orig_TBIPadConfig_windowSize);
+    XPHookInstance(tbPadCfg, NSSelectorFromString(@"deviceSize"), (IMP)hook_TBIPadConfig_windowSize, &orig_TBIPadConfig_deviceSize);
+    XPHookInstance(tbPadCfg, NSSelectorFromString(@"isIPad"), (IMP)hook_TBIPadConfig_isIPad, &orig_TBIPadConfig_isIPad);
+    XPHookInstance(tbPadCfg, NSSelectorFromString(@"isPortrait"), (IMP)hook_TBIPadConfig_isPortrait, &orig_TBIPadConfig_isPortrait);
+    XPHookInstance(tbPadCfg, NSSelectorFromString(@"sizeClass"), (IMP)hook_TBIPadConfig_sizeClass, &orig_TBIPadConfig_sizeClass);
+    XPHookInstance(tbPadCfg, NSSelectorFromString(@"sizeType"), (IMP)hook_TBIPadConfig_sizeType, &orig_TBIPadConfig_sizeType);
+
+    Class tbPadAdapt = objc_getClass("TBIPadAdaptiveConfig");
+    XPHookClass(tbPadAdapt, NSSelectorFromString(@"windowSize"), (IMP)hook_TBIPadAdaptive_windowSize, &orig_TBIPadAdaptive_windowSize);
+    XPHookClass(tbPadAdapt, NSSelectorFromString(@"deviceSize"), (IMP)hook_TBIPadAdaptive_windowSize, &orig_TBIPadAdaptive_deviceSize);
+    XPHookClass(tbPadAdapt, NSSelectorFromString(@"isIPad"), (IMP)hook_TBIPadAdaptive_isIPad, &orig_TBIPadAdaptive_isIPad);
+    XPHookClass(tbPadAdapt, NSSelectorFromString(@"isPortrait"), (IMP)hook_TBIPadAdaptive_isPortrait, &orig_TBIPadAdaptive_isPortrait);
+    XPHookClass(tbPadAdapt, NSSelectorFromString(@"sizeClass"), (IMP)hook_TBIPadAdaptive_sizeClass, &orig_TBIPadAdaptive_sizeClass);
+    XPHookClass(tbPadAdapt, NSSelectorFromString(@"sizeType"), (IMP)hook_TBIPadAdaptive_sizeType, &orig_TBIPadAdaptive_sizeType);
+
+    Class fmDXPad = objc_getClass("FMDXIPadInterfaceIMP");
+    XPHookClass(fmDXPad, NSSelectorFromString(@"windowSize"), (IMP)hook_FMDXIPad_windowSize, &orig_FMDXIPad_windowSize);
+    XPHookClass(fmDXPad, NSSelectorFromString(@"isIPad"), (IMP)hook_FMDXIPad_isIPad, &orig_FMDXIPad_isIPad);
+    XPHookClass(fmDXPad, NSSelectorFromString(@"isPortrait"), (IMP)hook_FMDXIPad_isPortrait, &orig_FMDXIPad_isPortrait);
+    XPHookClass(fmDXPad, NSSelectorFromString(@"sizeClass"), (IMP)hook_FMDXIPad_sizeClass, &orig_FMDXIPad_sizeClass);
+    XPHookClass(fmDXPad, NSSelectorFromString(@"sizeType"), (IMP)hook_FMDXIPad_sizeType, &orig_FMDXIPad_sizeType);
+
+    Class aliUI = objc_getClass("AliUIAdaptiveConfig");
+    XPHookInstance(aliUI, NSSelectorFromString(@"screenWidth"), (IMP)hook_AliUI_screenWidth, &orig_AliUI_screenWidth);
+    XPHookInstance(aliUI, NSSelectorFromString(@"screenHeight"), (IMP)hook_AliUI_screenHeight, &orig_AliUI_screenHeight);
+    XPHookInstance(aliUI, NSSelectorFromString(@"maxHorizontalViewWidth"), (IMP)hook_AliUI_maxHorizWidth, &orig_AliUI_maxHorizWidth);
+    XPHookInstance(aliUI, NSSelectorFromString(@"isIpad"), (IMP)hook_AliUI_true, &orig_AliUI_isIpad);
+    XPHookInstance(aliUI, NSSelectorFromString(@"enableLandscape"), (IMP)hook_AliUI_true, &orig_AliUI_enableLandscape);
+    XPHookInstance(aliUI, NSSelectorFromString(@"enableAutoLayoutUI"), (IMP)hook_AliUI_true, &orig_AliUI_enableAutoLayout);
+
+    Class dxGlobal = objc_getClass("DXGlobalConfig");
+    XPHookClass(dxGlobal, NSSelectorFromString(@"isPadMode"), (IMP)hook_DXGlobal_isPadMode, &orig_DXGlobal_isPadMode);
+
+    Class tbdGlobal = objc_getClass("TBDGlobalConfig");
+    XPHookClass(tbdGlobal, NSSelectorFromString(@"isPadMode"), (IMP)hook_TBDGlobal_isPadMode, &orig_TBDGlobal_isPadMode);
+    XPHookInstance(tbdGlobal, NSSelectorFromString(@"screenWidthOfUuid:"), (IMP)hook_TBDGlobal_screenWidth, &orig_TBDGlobal_screenWidth);
+    XPHookInstance(tbdGlobal, NSSelectorFromString(@"screenHeightOfUuid:"), (IMP)hook_TBDGlobal_screenHeight, &orig_TBDGlobal_screenHeight);
+
+    // 6. Multi-column Waterfalls
+    Class homeLayoutCfg = objc_getClass("_TtC8IFMatrix23HomeTabPageLayoutConfig");
+    XPHookClass(homeLayoutCfg, NSSelectorFromString(@"columnCountForWidth:"), (IMP)hook_HomeLayoutCfg_colForWidth, &orig_HomeLayoutCfg_colForWidth);
+    XPHookClass(homeLayoutCfg, NSSelectorFromString(@"columnCount"), (IMP)hook_HomeLayoutCfg_col, &orig_HomeLayoutCfg_col);
+    XPHookClass(homeLayoutCfg, NSSelectorFromString(@"dxGetFeedsCardWidthWithEngine:"), (IMP)hook_HomeLayoutCfg_dxCardWidth, &orig_HomeLayoutCfg_dxCardWidth);
+    XPHookClass(homeLayoutCfg, NSSelectorFromString(@"dxGetNewFeedsCardWidthWithEngine:"), (IMP)hook_HomeLayoutCfg_dxNewCardWidth, &orig_HomeLayoutCfg_dxNewCardWidth);
+
+    Class fy26Inner = objc_getClass("_TtC8IFMatrix28FY26HomeInnerPageViewAdapter");
+    XPHookInstance(fy26Inner, NSSelectorFromString(@"columnCountForContainerWidth:"), (IMP)hook_FY26Inner_colCountForWidth, &orig_FY26Inner_colCountForWidth);
+
+    Class fmHomeLayout = objc_getClass("FMHomeTabPageLayout");
+    XPHookInstance(fmHomeLayout, @selector(prepareLayout), (IMP)hook_FMHomeLayout_prepare, &orig_FMHomeLayout_prepare);
+
+    Class dxWaterfall = objc_getClass("DXWaterfallCollectionViewLayout");
+    XPHookInstance(dxWaterfall, @selector(prepareLayout), (IMP)hook_DXWaterfall_prepare, &orig_DXWaterfall_prepare);
+    XPHookInstance(dxWaterfall, @selector(shouldInvalidateLayoutForBoundsChange:), (IMP)hook_DXWaterfall_shouldInvalidate, &orig_DXWaterfall_shouldInvalidate);
+
+    Class ncWaterfall = objc_getClass("NCWaterfallFlowLayout");
+    XPHookInstance(ncWaterfall, NSSelectorFromString(@"numberOfColumns"), (IMP)hook_NCWaterfall_numCols, &orig_NCWaterfall_numCols);
+    XPHookInstance(ncWaterfall, @selector(shouldInvalidateLayoutForBoundsChange:), (IMP)hook_NCWaterfall_shouldInvalidate, &orig_NCWaterfall_shouldInvalidate);
+
+    Class xsWaterfall = objc_getClass("XSearchWaterfallLayout");
+    XPHookInstance(xsWaterfall, @selector(prepareLayout), (IMP)hook_XSWaterfall_prepare, &orig_XSWaterfall_prepare);
+    XPHookInstance(xsWaterfall, @selector(columnCountForSection:), (IMP)hook_XSWaterfall_colForSection, &orig_XSWaterfall_colForSection);
+    XPHookInstance(xsWaterfall, @selector(shouldInvalidateLayoutForBoundsChange:), (IMP)hook_XSWaterfall_shouldInvalidate, &orig_XSWaterfall_shouldInvalidate);
+
+    Class mainSearchVC = objc_getClass("_TtC12XSearchSwift29MainSearchFeedsViewController");
+    XPHookInstance(mainSearchVC, NSSelectorFromString(@"collectionView:layout:columnCountForSection:"), (IMP)hook_MainSearch_colCount, &orig_MainSearch_colCount);
+
+    XPHookInstance([UICollectionView class], @selector(layoutSubviews), (IMP)hook_UICollectionView_layoutSubviews, &orig_UICollectionView_layoutSubviews);
+
+    // 7. Standalone Flutter Style 1 (600pt centered clamping)
+    Class flutterVC = objc_getClass("FlutterViewController");
+    XPHookInstance(flutterVC, @selector(viewDidLayoutSubviews), (IMP)hook_FlutterVC_viewDidLayout, &orig_FlutterVC_viewDidLayout);
+
+    // 8. "我的" Centered 760pt iPad Card Flow via DinamicXEngine (xAccount only)
+    Class dxEngine = objc_getClass("DinamicXEngine");
+    XPHookInstance(dxEngine, NSSelectorFromString(@"initWithConfig:"), (IMP)hook_DXEngine_initWithConfig, &orig_DXEngine_initWithConfig);
+    XPHookInstance(dxEngine, NSSelectorFromString(@"setScreenSize:"), (IMP)hook_DXEngine_setScreenSize, &orig_DXEngine_setScreenSize);
+    XPHookInstance(dxEngine, NSSelectorFromString(@"screenSize"), (IMP)hook_DXEngine_screenSize, &orig_DXEngine_screenSize);
+    XPHookInstance(dxEngine, NSSelectorFromString(@"screenRatio"), (IMP)hook_DXEngine_screenRatio, &orig_DXEngine_screenRatio);
+    XPHookInstance(dxEngine, NSSelectorFromString(@"_sizeForTemplate:data:widthSpec:heightSpec:context:indexPath:options:"), (IMP)hook_DXEngine_sizeForTpl, &orig_DXEngine_sizeForTpl);
+    XPHookInstance(dxEngine, NSSelectorFromString(@"_renderTemplate:data:inRootView:widthSpec:heightSpec:context:indexPath:options:"), (IMP)hook_DXEngine_renderTpl, &orig_DXEngine_renderTpl);
+    XPHookInstance(dxEngine, NSSelectorFromString(@"prefetchTemplate:data:widthSpec:heightSpec:context:indexPath:"), (IMP)hook_DXEngine_prefetchTpl, &orig_DXEngine_prefetchTpl);
+
+    XPLog(@"Stage Manager layout hooks installed.");
+}
