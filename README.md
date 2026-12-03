@@ -13,7 +13,7 @@
   - **iOS 17–18+**：使用 `UITraitOverrides` 与完整 `UIWindowScene` 几何变更同步，同时屏蔽高版本 SDK 引入的私有系统特征接口防止旧系统闪退。
 - **设备形态**：
   - **iPad**：解锁通用设备家族、全四向旋转、iPadOS 15 分屏/侧拉及 iPadOS 16+ 台前调度自由调节、宽屏私信双栏与「我的」760pt 居中卡片流；
-  - **iPhone**：自动按设备类型隔离 iPad 专属分栏/折叠态覆写，保留原汁原味的单手布局，同时可用广告屏蔽、「我的」精简与首页双指调列（1–4 列）。
+  - **iPhone**：自动按设备类型隔离 iPad 专属分栏/屏幕/自适应配置覆写，修正 DinamicX 卡片 `AP/NP` 比例换算以保留原汁原味的单手双列布局，同时可用广告屏蔽、「我的」精简与首页双指调列（1–3 列，与 iPad 独立记忆）。
 
 ---
 
@@ -25,7 +25,7 @@
 
 ### 2. 首页瀑布流 & 双指捏合调节列数
 - **自适应基础列数**：`< 540pt` 为 2 列，`540–900pt` 为 3 列，`>= 900pt` 为 4 列，覆盖首页与搜索多套瀑布流布局（`FMHomeTabPageLayout`、`DXWaterfallCollectionViewLayout`、`NCWaterfallFlowLayout`、`XSearchWaterfallLayout`、`FY26HomeInnerPageViewAdapter`、`HomeTabPageLayoutConfig`）。
-- **双指捏合缩放列数**：在首页瀑布流支持双指张开/捏合手势实时切换商品列数并弹出列数 HUD 提示（宽屏支持 `2–6` 列、窄屏支持 `1–4` 列），自动清除 DinamicX / 组件缓存尺寸并持久化至 `NSUserDefaults`。
+- **双指捏合缩放列数**：在首页瀑布流支持双指张开/捏合手势实时切换商品列数并弹出列数 HUD 提示（宽屏支持 `2–6` 列、窄屏支持 `1–3` 列，iPad 与 iPhone 各自独立持久化至 `NSUserDefaults`），自动清除 DinamicX / 组件缓存尺寸；iPhone 默认保持原版双列不干预。
 
 ### 3. 私信双栏比例与独立 Flutter 居中适配
 - **消息分栏（Scheme A）**：当窗口宽度 `>= 860pt` 时启用双栏布局，左侧会话列表收敛在约 **28%**（`300–370pt`），右侧聊天详情占据主体（`>= 540pt`）；窗口缩小到 `< 860pt` 时自动退回单栏。

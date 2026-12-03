@@ -291,7 +291,7 @@ static BOOL XPIsAppLayoutCaller(void *retAddr) {
 static IMP orig_UIScreen_bounds = NULL;
 static CGRect hook_UIScreen_bounds(UIScreen *self, SEL _cmd) {
     CGRect origRect = ((CGRect (*)(id, SEL))orig_UIScreen_bounds)(self, _cmd);
-    if (self != [UIScreen mainScreen]) return origRect;
+    if (!XPIsPadDevice() || self != [UIScreen mainScreen]) return origRect;
     if (XPIsAppLayoutCaller(__builtin_return_address(0))) {
         BOOL found = NO;
         CGRect winBounds = XPActiveWindowBounds(&found);
@@ -305,7 +305,7 @@ static CGRect hook_UIScreen_bounds(UIScreen *self, SEL _cmd) {
 static IMP orig_UIScreen_appFrame = NULL;
 static CGRect hook_UIScreen_appFrame(UIScreen *self, SEL _cmd) {
     CGRect origRect = ((CGRect (*)(id, SEL))orig_UIScreen_appFrame)(self, _cmd);
-    if (self != [UIScreen mainScreen]) return origRect;
+    if (!XPIsPadDevice() || self != [UIScreen mainScreen]) return origRect;
     if (XPIsAppLayoutCaller(__builtin_return_address(0))) {
         BOOL found = NO;
         CGRect winBounds = XPActiveWindowBounds(&found);
@@ -328,29 +328,35 @@ static void hook_FMSceneDelegate_willConnect(id self, SEL _cmd, id scene, id ses
     UIWindow *winNow = [self respondsToSelector:@selector(window)] ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(window)) : nil;
     XPLog(@"FMSceneDelegate willConnect end (win=%@, bounds=%@, rootVC=%@)",
           winNow, winNow ? NSStringFromCGRect(winNow.bounds) : @"(nil)", winNow.rootViewController);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        UIWindow *win = [self respondsToSelector:@selector(window)] ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(window)) : XPActiveKeyWindow();
-        XPSyncWindowMetricsAndScheduleRefresh(win);
-    });
+    if (XPIsPadDevice()) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            UIWindow *win = [self respondsToSelector:@selector(window)] ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(window)) : XPActiveKeyWindow();
+            XPSyncWindowMetricsAndScheduleRefresh(win);
+        });
+    }
 }
 
 static IMP orig_FMSceneDelegate_didUpdateCoord = NULL;
 static void hook_FMSceneDelegate_didUpdateCoord(id self, SEL _cmd, id windowScene, id prevSpace, NSInteger prevOrient, id prevTraits) {
     ((void (*)(id, SEL, id, id, NSInteger, id))orig_FMSceneDelegate_didUpdateCoord)(self, _cmd, windowScene, prevSpace, prevOrient, prevTraits);
-    UIWindow *win = [self respondsToSelector:@selector(window)] ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(window)) : XPActiveKeyWindow();
-    XPSyncWindowMetricsAndScheduleRefresh(win);
+    if (XPIsPadDevice()) {
+        UIWindow *win = [self respondsToSelector:@selector(window)] ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(window)) : XPActiveKeyWindow();
+        XPSyncWindowMetricsAndScheduleRefresh(win);
+    }
 }
 
 static IMP orig_FMSceneDelegate_didUpdateGeom = NULL;
 static void hook_FMSceneDelegate_didUpdateGeom(id self, SEL _cmd, id windowScene, id prevGeom) {
     ((void (*)(id, SEL, id, id))orig_FMSceneDelegate_didUpdateGeom)(self, _cmd, windowScene, prevGeom);
-    UIWindow *win = [self respondsToSelector:@selector(window)] ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(window)) : XPActiveKeyWindow();
-    XPSyncWindowMetricsAndScheduleRefresh(win);
+    if (XPIsPadDevice()) {
+        UIWindow *win = [self respondsToSelector:@selector(window)] ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(window)) : XPActiveKeyWindow();
+        XPSyncWindowMetricsAndScheduleRefresh(win);
+    }
 }
 
 static IMP orig_FMSceneDelegate_orientations = NULL;
 static NSUInteger hook_FMSceneDelegate_orientations(id self, SEL _cmd, id windowScene) {
-    if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad) {
+    if (XPIsPadDevice()) {
         return UIInterfaceOrientationMaskAll;
     }
     return ((NSUInteger (*)(id, SEL, id))orig_FMSceneDelegate_orientations)(self, _cmd, windowScene);
@@ -391,7 +397,9 @@ static BOOL XPIsPrivacyShowingNow(void) {
 
 static IMP orig_FMiOSVersion_isIPad = NULL;
 static BOOL hook_FMiOSVersion_isIPad(id self, SEL _cmd) {
-    (void)self; (void)_cmd;
+    if (!XPIsPadDevice()) {
+        return orig_FMiOSVersion_isIPad ? ((BOOL (*)(id, SEL))orig_FMiOSVersion_isIPad)(self, _cmd) : NO;
+    }
     if (gXPForceNotIPad) return NO;
     return ((BOOL (*)(id, SEL))orig_FMiOSVersion_isIPad)(self, _cmd);
 }
@@ -497,6 +505,11 @@ static void hook_FMRoot_viewDidAppear(UIViewController *self, SEL _cmd, BOOL ani
 
 static IMP orig_FMRoot_usesAdaptiveTabLayout = NULL;
 static BOOL hook_FMRoot_usesAdaptiveTabLayout(UIViewController *self, SEL _cmd) {
+    if (!XPIsPadDevice()) {
+        return orig_FMRoot_usesAdaptiveTabLayout
+            ? ((BOOL (*)(id, SEL))orig_FMRoot_usesAdaptiveTabLayout)(self, _cmd)
+            : NO;
+    }
     SEL verticalEdgeSel = NSSelectorFromString(@"verticalBarEdge");
     if (![UITraitCollection instancesRespondToSelector:verticalEdgeSel]) {
         return NO;
@@ -525,6 +538,10 @@ static void hook_FMRoot_loadTabs(id self, SEL _cmd) {
 
 static IMP orig_FMRoot_willTransition = NULL;
 static void hook_FMRoot_willTransition(UIViewController *self, SEL _cmd, CGSize size, id<UIViewControllerTransitionCoordinator> coordinator) {
+    if (!XPIsPadDevice()) {
+        ((void (*)(id, SEL, CGSize, id))orig_FMRoot_willTransition)(self, _cmd, size, coordinator);
+        return;
+    }
     XPUpdateCachedWindowBounds(CGRectMake(0, 0, size.width, size.height));
     XPUpdateHorizontalSizeClassForVC(self, size.width);
     ((void (*)(id, SEL, CGSize, id))orig_FMRoot_willTransition)(self, _cmd, size, coordinator);
@@ -625,7 +642,7 @@ static void hook_FMSplitRule_setPreferredFraction(id self, SEL _cmd, double frac
 
 static IMP orig_FMSplit_orientations = NULL;
 static NSUInteger hook_FMSplit_orientations(id self, SEL _cmd) {
-    if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad) {
+    if (XPIsPadDevice()) {
         return UIInterfaceOrientationMaskAll;
     }
     return ((NSUInteger (*)(id, SEL))orig_FMSplit_orientations)(self, _cmd);
@@ -856,18 +873,34 @@ static double hook_TBDGlobal_screenHeight(id self, SEL _cmd, id uuid) {
 // ---------------------------------------------------------------------------
 // 6. Dynamic Multi-Column Waterfall Layouts + Home Pinch-to-Zoom Columns
 // ---------------------------------------------------------------------------
-static NSInteger gXPHomeColumnDelta = 0; // <0: pinch out (larger cards, fewer cols), >0: pinch in (more cols)
+static NSInteger gXPHomeColumnDeltaPad = 0;   // <0: pinch out (larger cards, fewer cols), >0: pinch in (more cols)
+static NSInteger gXPHomeColumnDeltaPhone = 0;
 static NSString *const kXPHomeColumnDeltaKey = @"XianyuPad.HomeColumnDelta";
+static NSString *const kXPPhoneHomeColumnDeltaKey = @"XianyuPad.HomeColumnDelta.Phone";
 static const void *kXPPinchTargetKey = &kXPPinchTargetKey;
 static const void *kXPLastPinchDeltaKey = &kXPLastPinchDeltaKey;
 static const void *kXPPinchHUDKey = &kXPPinchHUDKey;
 static NSUInteger gXPPinchHUDGen = 0;
 
+static inline NSInteger XPActiveHomeColumnDelta(void) {
+    return XPIsPadDevice() ? gXPHomeColumnDeltaPad : gXPHomeColumnDeltaPhone;
+}
+
+static inline void XPSetActiveHomeColumnDelta(NSInteger delta) {
+    if (XPIsPadDevice()) {
+        gXPHomeColumnDeltaPad = delta;
+        [[NSUserDefaults standardUserDefaults] setInteger:delta forKey:kXPHomeColumnDeltaKey];
+    } else {
+        gXPHomeColumnDeltaPhone = delta;
+        [[NSUserDefaults standardUserDefaults] setInteger:delta forKey:kXPPhoneHomeColumnDeltaKey];
+    }
+}
+
 static NSUInteger XPPinchedColumnCountForWidth(CGFloat width) {
     NSUInteger baseCols = XPColumnCountForWidth(width);
     NSInteger minCols = (width < 520.0) ? 1 : 2;
-    NSInteger maxCols = (width < 520.0) ? 4 : 6;
-    NSInteger target = (NSInteger)baseCols + gXPHomeColumnDelta;
+    NSInteger maxCols = (width < 520.0) ? 3 : 6;
+    NSInteger target = (NSInteger)baseCols + XPActiveHomeColumnDelta();
     if (target < minCols) target = minCols;
     if (target > maxCols) target = maxCols;
     return (NSUInteger)target;
@@ -909,34 +942,44 @@ static void XPShowColumnHUDInWindow(UIWindow *win, NSUInteger cols) {
     });
 }
 
+static void XPClearComponentsInArray(NSArray *items) {
+    if (![items isKindOfClass:[NSArray class]]) return;
+    SEL setCacheSizeSel = NSSelectorFromString(@"setCacheSize:");
+    SEL setViewSizeCacheSel = NSSelectorFromString(@"setViewSizeCache:");
+    SEL setForceBindSel = NSSelectorFromString(@"setForceCellToBind:");
+    for (id obj in items) {
+        if ([obj isKindOfClass:[NSArray class]]) {
+            XPClearComponentsInArray((NSArray *)obj);
+            continue;
+        }
+        if ([obj respondsToSelector:setCacheSizeSel]) {
+            ((void (*)(id, SEL, CGSize))objc_msgSend)(obj, setCacheSizeSel, CGSizeZero);
+        }
+        if ([obj respondsToSelector:setViewSizeCacheSel]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(obj, setViewSizeCacheSel, nil);
+        }
+        if ([obj respondsToSelector:setForceBindSel]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(obj, setForceBindSel, YES);
+        }
+    }
+}
+
 static void XPClearCachedItemSizesInAdapter(id adapter) {
     if (!adapter) return;
-    NSArray *items = nil;
     SEL collDataSel = NSSelectorFromString(@"collectionData");
     if ([adapter respondsToSelector:collDataSel]) {
         id dataObj = ((id (*)(id, SEL))objc_msgSend)(adapter, collDataSel);
         if ([dataObj isKindOfClass:[NSArray class]]) {
-            items = dataObj;
+            XPClearComponentsInArray((NSArray *)dataObj);
         }
     }
-    if (!items && [adapter respondsToSelector:@selector(listForSection:)]) {
-        id sec0 = ((id (*)(id, SEL, NSInteger))objc_msgSend)(adapter, NSSelectorFromString(@"listForSection:"), 0);
-        if ([sec0 isKindOfClass:[NSArray class]]) {
-            items = sec0;
-        }
-    }
-    SEL setCacheSizeSel = NSSelectorFromString(@"setCacheSize:");
-    SEL setViewSizeCacheSel = NSSelectorFromString(@"setViewSizeCache:");
-    SEL setForceBindSel = NSSelectorFromString(@"setForceCellToBind:");
-    for (id comp in items) {
-        if ([comp respondsToSelector:setCacheSizeSel]) {
-            ((void (*)(id, SEL, CGSize))objc_msgSend)(comp, setCacheSizeSel, CGSizeZero);
-        }
-        if ([comp respondsToSelector:setViewSizeCacheSel]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(comp, setViewSizeCacheSel, nil);
-        }
-        if ([comp respondsToSelector:setForceBindSel]) {
-            ((void (*)(id, SEL, BOOL))objc_msgSend)(comp, setForceBindSel, YES);
+    SEL listForSecSel = NSSelectorFromString(@"listForSection:");
+    if ([adapter respondsToSelector:listForSecSel]) {
+        for (NSInteger sec = 0; sec < 3; sec++) {
+            id secItems = ((id (*)(id, SEL, NSInteger))objc_msgSend)(adapter, listForSecSel, sec);
+            if ([secItems isKindOfClass:[NSArray class]]) {
+                XPClearComponentsInArray((NSArray *)secItems);
+            }
         }
     }
 }
@@ -947,13 +990,12 @@ static void XPRelayoutHomeCollectionView(UICollectionView *cv) {
     if (w < 100.0) return;
 
     NSUInteger cols = XPPinchedColumnCountForWidth(w);
-    objc_setAssociatedObject(cv, kXPLastPinchDeltaKey, @(gXPHomeColumnDelta), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(cv, kXPLastPinchDeltaKey, @(XPActiveHomeColumnDelta()), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     id delegateObj = cv.delegate;
     id dataSourceObj = cv.dataSource;
     SEL updateWidthSel = NSSelectorFromString(@"updateContainerWidth:");
     SEL refreshLayoutSel = NSSelectorFromString(@"refreshForContainerLayoutChange");
-    SEL setFeedsWidthSel = NSSelectorFromString(@"setFeedsWidth:");
     SEL setColCountSel = NSSelectorFromString(@"setColumnCount:");
 
     id adapter = nil;
@@ -968,9 +1010,6 @@ static void XPRelayoutHomeCollectionView(UICollectionView *cv) {
     }
 
     UICollectionViewLayout *layout = cv.collectionViewLayout;
-    if ([layout respondsToSelector:setFeedsWidthSel]) {
-        ((void (*)(id, SEL, float))objc_msgSend)(layout, setFeedsWidthSel, (float)w);
-    }
     if ([layout respondsToSelector:setColCountSel]) {
         ((void (*)(id, SEL, NSUInteger))objc_msgSend)(layout, setColCountSel, cols);
     }
@@ -1015,7 +1054,7 @@ static void XPRelayoutHomeCollectionView(UICollectionView *cv) {
     if (w < 100.0) return;
     NSUInteger baseCols = XPColumnCountForWidth(w);
     NSInteger minCols = (w < 520.0) ? 1 : 2;
-    NSInteger maxCols = (w < 520.0) ? 4 : 6;
+    NSInteger maxCols = (w < 520.0) ? 3 : 6;
     NSUInteger curCols = XPPinchedColumnCountForWidth(w);
 
     CGFloat ratio = pinch.scale / MAX(0.2, self.anchorScale);
@@ -1039,8 +1078,7 @@ static void XPRelayoutHomeCollectionView(UICollectionView *cv) {
         return;
     }
 
-    gXPHomeColumnDelta = nextCols - (NSInteger)baseCols;
-    [[NSUserDefaults standardUserDefaults] setInteger:gXPHomeColumnDelta forKey:kXPHomeColumnDeltaKey];
+    XPSetActiveHomeColumnDelta(nextCols - (NSInteger)baseCols);
 
     UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
     [haptic impactOccurred];
@@ -1051,7 +1089,7 @@ static void XPRelayoutHomeCollectionView(UICollectionView *cv) {
 
 static CGFloat XPEffectiveHomeFeedWidth(void) {
     CGFloat w = XPActiveWindowSize().width;
-    if (NSThread.isMainThread && XPIsWideSplitWidth(w)) {
+    if (XPIsPadDevice() && NSThread.isMainThread && XPIsWideSplitWidth(w)) {
         UIWindow *win = XPActiveKeyWindow();
         if (win && XPHasActiveSplitSecondaryInVC(win.rootViewController)) {
             w = XPPrimaryPaneWidthForTotalWidth(w);
@@ -1060,21 +1098,72 @@ static CGFloat XPEffectiveHomeFeedWidth(void) {
     return w;
 }
 
+static double XPComputeDXCardWidthAP(id layoutCfgCls, id engine) {
+    CGFloat w = XPEffectiveHomeFeedWidth();
+    NSUInteger cols = XPPinchedColumnCountForWidth(w);
+    double pad = 12.0;
+    double gap = 9.0;
+    SEL padSel = NSSelectorFromString(@"padding");
+    if (layoutCfgCls && [layoutCfgCls respondsToSelector:padSel]) {
+        double p = ((double (*)(id, SEL))objc_msgSend)(layoutCfgCls, padSel);
+        if (isfinite(p) && p >= 2.0 && p <= 32.0) pad = p;
+    }
+    SEL colSpaceSel = NSSelectorFromString(@"columnSpacing");
+    if (layoutCfgCls && [layoutCfgCls respondsToSelector:colSpaceSel]) {
+        double g = ((double (*)(id, SEL))objc_msgSend)(layoutCfgCls, colSpaceSel);
+        if (isfinite(g) && g >= 2.0 && g <= 32.0) gap = g;
+    }
+    double rawNP = (w - pad * 2.0 - gap * (double)(cols > 1 ? cols - 1 : 0)) / (double)MAX((NSUInteger)1, cols);
+    rawNP = floor(rawNP);
+    // Keep card width <= cvWidth / cols so FMHomeTabPageLayout never spans full-row (column = -1).
+    double safeMax = floor((w - 1.0) / (double)MAX((NSUInteger)1, cols));
+    if (rawNP > safeMax) rawNP = safeMax;
+    if (rawNP < 60.0) rawNP = 60.0;
+
+    Class fmDXSwiftCls = objc_getClass("FMDinamicXSwift");
+    SEL np2apSel = NSSelectorFromString(@"fm_DX_NP_2_AP:engine:");
+    if (fmDXSwiftCls && [fmDXSwiftCls respondsToSelector:np2apSel]) {
+        double ap = ((double (*)(id, SEL, double, id))objc_msgSend)(fmDXSwiftCls, np2apSel, rawNP, engine);
+        if (isfinite(ap) && ap > 1.0) {
+            return ap;
+        }
+    }
+    Class dxGlobal = objc_getClass("FMDXGlobalConfig");
+    BOOL padMode = (dxGlobal && [dxGlobal respondsToSelector:NSSelectorFromString(@"isPadMode")])
+        ? ((BOOL (*)(id, SEL))objc_msgSend)(dxGlobal, NSSelectorFromString(@"isPadMode"))
+        : XPIsPadDevice();
+    if (!padMode && engine && [engine respondsToSelector:@selector(screenRatio)]) {
+        double ratio = ((double (*)(id, SEL))objc_msgSend)(engine, NSSelectorFromString(@"screenRatio"));
+        if (isfinite(ratio) && ratio > 0.1) {
+            return rawNP / ratio;
+        }
+    }
+    return rawNP;
+}
+
 static IMP orig_UIScreen_isScreenAdapterDisable = NULL;
 static BOOL hook_UIScreen_isScreenAdapterDisable(id self, SEL _cmd) {
-    (void)orig_UIScreen_isScreenAdapterDisable;
+    if (!XPIsPadDevice()) {
+        return orig_UIScreen_isScreenAdapterDisable
+            ? ((BOOL (*)(id, SEL))orig_UIScreen_isScreenAdapterDisable)(self, _cmd)
+            : NO;
+    }
     return NO;
 }
 
 static IMP orig_UIScreen_doubleFeedColumns = NULL;
 static NSUInteger hook_UIScreen_doubleFeedColumns(id self, SEL _cmd) {
-    (void)orig_UIScreen_doubleFeedColumns;
+    if (!XPIsPadDevice() && XPActiveHomeColumnDelta() == 0 && orig_UIScreen_doubleFeedColumns) {
+        return ((NSUInteger (*)(id, SEL))orig_UIScreen_doubleFeedColumns)(self, _cmd);
+    }
     return XPPinchedColumnCountForWidth(XPEffectiveHomeFeedWidth());
 }
 
 static IMP orig_UIScreen_doubleFeedColumnsForWidth = NULL;
 static NSUInteger hook_UIScreen_doubleFeedColumnsForWidth(id self, SEL _cmd, double width) {
-    (void)orig_UIScreen_doubleFeedColumnsForWidth;
+    if (!XPIsPadDevice() && XPActiveHomeColumnDelta() == 0 && orig_UIScreen_doubleFeedColumnsForWidth) {
+        return ((NSUInteger (*)(id, SEL, double))orig_UIScreen_doubleFeedColumnsForWidth)(self, _cmd, width);
+    }
     if (!isfinite(width) || width < 100.0) {
         width = XPEffectiveHomeFeedWidth();
     }
@@ -1083,61 +1172,60 @@ static NSUInteger hook_UIScreen_doubleFeedColumnsForWidth(id self, SEL _cmd, dou
 
 static IMP orig_HomeLayoutCfg_colForWidth = NULL;
 static NSUInteger hook_HomeLayoutCfg_colForWidth(id self, SEL _cmd, double width) {
-    (void)orig_HomeLayoutCfg_colForWidth;
+    if (!XPIsPadDevice() && XPActiveHomeColumnDelta() == 0 && orig_HomeLayoutCfg_colForWidth) {
+        return ((NSUInteger (*)(id, SEL, double))orig_HomeLayoutCfg_colForWidth)(self, _cmd, width);
+    }
     if (width < 100.0) width = XPEffectiveHomeFeedWidth();
     return XPPinchedColumnCountForWidth(width);
 }
 
 static IMP orig_HomeLayoutCfg_col = NULL;
 static NSUInteger hook_HomeLayoutCfg_col(id self, SEL _cmd) {
-    (void)orig_HomeLayoutCfg_col;
+    if (!XPIsPadDevice() && XPActiveHomeColumnDelta() == 0 && orig_HomeLayoutCfg_col) {
+        return ((NSUInteger (*)(id, SEL))orig_HomeLayoutCfg_col)(self, _cmd);
+    }
     return XPPinchedColumnCountForWidth(XPEffectiveHomeFeedWidth());
 }
 
 static IMP orig_HomeLayoutCfg_dxCardWidth = NULL;
 static double hook_HomeLayoutCfg_dxCardWidth(id self, SEL _cmd, id engine) {
-    (void)orig_HomeLayoutCfg_dxCardWidth;
-    (void)engine;
-    CGFloat w = XPEffectiveHomeFeedWidth();
-    NSUInteger cols = XPPinchedColumnCountForWidth(w);
-    double pad = 12.0;
-    double gap = 9.0;
-    return floor((w - pad * 2.0 - gap * (cols - 1)) / (double)cols);
+    if (!XPIsPadDevice() && XPActiveHomeColumnDelta() == 0 && orig_HomeLayoutCfg_dxCardWidth) {
+        return ((double (*)(id, SEL, id))orig_HomeLayoutCfg_dxCardWidth)(self, _cmd, engine);
+    }
+    return XPComputeDXCardWidthAP(self, engine);
 }
 
 static IMP orig_HomeLayoutCfg_dxNewCardWidth = NULL;
 static double hook_HomeLayoutCfg_dxNewCardWidth(id self, SEL _cmd, id engine) {
-    (void)orig_HomeLayoutCfg_dxNewCardWidth;
-    (void)engine;
-    CGFloat w = XPEffectiveHomeFeedWidth();
-    NSUInteger cols = XPPinchedColumnCountForWidth(w);
-    double pad = 12.0;
-    double gap = 9.0;
-    return floor((w - pad * 2.0 - gap * (cols - 1)) / (double)cols);
+    if (!XPIsPadDevice() && XPActiveHomeColumnDelta() == 0 && orig_HomeLayoutCfg_dxNewCardWidth) {
+        return ((double (*)(id, SEL, id))orig_HomeLayoutCfg_dxNewCardWidth)(self, _cmd, engine);
+    }
+    return XPComputeDXCardWidthAP(self, engine);
 }
 
 static IMP orig_FY26Inner_colCountForWidth = NULL;
 static NSInteger hook_FY26Inner_colCountForWidth(id self, SEL _cmd, double width) {
-    (void)orig_FY26Inner_colCountForWidth;
+    if (!XPIsPadDevice() && XPActiveHomeColumnDelta() == 0 && orig_FY26Inner_colCountForWidth) {
+        return ((NSInteger (*)(id, SEL, double))orig_FY26Inner_colCountForWidth)(self, _cmd, width);
+    }
     if (!isfinite(width) || width < 100.0) width = XPEffectiveHomeFeedWidth();
     return (NSInteger)XPPinchedColumnCountForWidth(width);
 }
 
 static IMP orig_FMHomeLayout_prepare = NULL;
 static void hook_FMHomeLayout_prepare(UICollectionViewLayout *self, SEL _cmd) {
-    CGFloat w = self.collectionView ? self.collectionView.bounds.size.width : 0.0;
-    if (w > 100.0) {
-        NSInteger curCols = 2;
-        if ([self respondsToSelector:@selector(columnCount)]) {
-            curCols = ((NSInteger (*)(id, SEL))objc_msgSend)(self, @selector(columnCount));
-        }
-        if (curCols >= 1) {
-            NSUInteger cols = XPPinchedColumnCountForWidth(w);
-            if ([self respondsToSelector:@selector(setFeedsWidth:)]) {
-                ((void (*)(id, SEL, float))objc_msgSend)(self, @selector(setFeedsWidth:), (float)w);
+    if (XPIsPadDevice() || XPActiveHomeColumnDelta() != 0) {
+        CGFloat w = self.collectionView ? self.collectionView.bounds.size.width : 0.0;
+        if (w > 100.0) {
+            NSInteger curCols = 2;
+            if ([self respondsToSelector:@selector(columnCount)]) {
+                curCols = ((NSInteger (*)(id, SEL))objc_msgSend)(self, @selector(columnCount));
             }
-            if ([self respondsToSelector:@selector(setColumnCount:)]) {
-                ((void (*)(id, SEL, NSUInteger))objc_msgSend)(self, @selector(setColumnCount:), cols);
+            if (curCols >= 1) {
+                NSUInteger cols = XPPinchedColumnCountForWidth(w);
+                if ([self respondsToSelector:@selector(setColumnCount:)]) {
+                    ((void (*)(id, SEL, NSUInteger))objc_msgSend)(self, @selector(setColumnCount:), cols);
+                }
             }
         }
     }
@@ -1146,16 +1234,18 @@ static void hook_FMHomeLayout_prepare(UICollectionViewLayout *self, SEL _cmd) {
 
 static IMP orig_DXWaterfall_prepare = NULL;
 static void hook_DXWaterfall_prepare(UICollectionViewLayout *self, SEL _cmd) {
-    CGFloat w = self.collectionView ? self.collectionView.bounds.size.width : 0.0;
-    if (w > 100.0 && [self respondsToSelector:@selector(columnCount)]) {
-        int curCols = ((int (*)(id, SEL))objc_msgSend)(self, @selector(columnCount));
-        if (curCols >= 1) {
-            int newCols = (int)XPPinchedColumnCountForWidth(w);
-            if ([self respondsToSelector:@selector(setColumnCount:)]) {
-                ((void (*)(id, SEL, int))objc_msgSend)(self, @selector(setColumnCount:), newCols);
-            }
-            if ([self respondsToSelector:@selector(setRecyclerWidth:)]) {
-                ((void (*)(id, SEL, double))objc_msgSend)(self, @selector(setRecyclerWidth:), (double)w);
+    if (XPIsPadDevice() || XPActiveHomeColumnDelta() != 0) {
+        CGFloat w = self.collectionView ? self.collectionView.bounds.size.width : 0.0;
+        if (w > 100.0 && [self respondsToSelector:@selector(columnCount)]) {
+            int curCols = ((int (*)(id, SEL))objc_msgSend)(self, @selector(columnCount));
+            if (curCols >= 1) {
+                int newCols = (int)XPPinchedColumnCountForWidth(w);
+                if ([self respondsToSelector:@selector(setColumnCount:)]) {
+                    ((void (*)(id, SEL, int))objc_msgSend)(self, @selector(setColumnCount:), newCols);
+                }
+                if ([self respondsToSelector:@selector(setRecyclerWidth:)]) {
+                    ((void (*)(id, SEL, double))objc_msgSend)(self, @selector(setRecyclerWidth:), (double)w);
+                }
             }
         }
     }
@@ -1164,7 +1254,8 @@ static void hook_DXWaterfall_prepare(UICollectionViewLayout *self, SEL _cmd) {
 
 static IMP orig_DXWaterfall_shouldInvalidate = NULL;
 static BOOL hook_DXWaterfall_shouldInvalidate(UICollectionViewLayout *self, SEL _cmd, CGRect newBounds) {
-    if (self.collectionView && fabs(newBounds.size.width - self.collectionView.bounds.size.width) > 1.0) {
+    if ((XPIsPadDevice() || XPActiveHomeColumnDelta() != 0) &&
+        self.collectionView && fabs(newBounds.size.width - self.collectionView.bounds.size.width) > 1.0) {
         return YES;
     }
     return ((BOOL (*)(id, SEL, CGRect))orig_DXWaterfall_shouldInvalidate)(self, _cmd, newBounds);
@@ -1173,6 +1264,7 @@ static BOOL hook_DXWaterfall_shouldInvalidate(UICollectionViewLayout *self, SEL 
 static IMP orig_NCWaterfall_numCols = NULL;
 static NSInteger hook_NCWaterfall_numCols(UICollectionViewLayout *self, SEL _cmd) {
     NSInteger origCols = ((NSInteger (*)(id, SEL))orig_NCWaterfall_numCols)(self, _cmd);
+    if (!XPIsPadDevice() && XPActiveHomeColumnDelta() == 0) return origCols;
     CGFloat w = self.collectionView ? self.collectionView.bounds.size.width : 0.0;
     if (origCols >= 1 && w > 100.0) {
         return (NSInteger)XPPinchedColumnCountForWidth(w);
@@ -1182,7 +1274,8 @@ static NSInteger hook_NCWaterfall_numCols(UICollectionViewLayout *self, SEL _cmd
 
 static IMP orig_NCWaterfall_shouldInvalidate = NULL;
 static BOOL hook_NCWaterfall_shouldInvalidate(UICollectionViewLayout *self, SEL _cmd, CGRect newBounds) {
-    if (self.collectionView && fabs(newBounds.size.width - self.collectionView.bounds.size.width) > 1.0) {
+    if ((XPIsPadDevice() || XPActiveHomeColumnDelta() != 0) &&
+        self.collectionView && fabs(newBounds.size.width - self.collectionView.bounds.size.width) > 1.0) {
         return YES;
     }
     return ((BOOL (*)(id, SEL, CGRect))orig_NCWaterfall_shouldInvalidate)(self, _cmd, newBounds);
@@ -1190,11 +1283,13 @@ static BOOL hook_NCWaterfall_shouldInvalidate(UICollectionViewLayout *self, SEL 
 
 static IMP orig_XSWaterfall_prepare = NULL;
 static void hook_XSWaterfall_prepare(UICollectionViewLayout *self, SEL _cmd) {
-    CGFloat w = self.collectionView ? self.collectionView.bounds.size.width : 0.0;
-    if (w > 100.0 && [self respondsToSelector:@selector(columnCount)]) {
-        NSInteger curCols = ((NSInteger (*)(id, SEL))objc_msgSend)(self, @selector(columnCount));
-        if (curCols >= 1 && [self respondsToSelector:@selector(setColumnCount:)]) {
-            ((void (*)(id, SEL, NSInteger))objc_msgSend)(self, @selector(setColumnCount:), (NSInteger)XPPinchedColumnCountForWidth(w));
+    if (XPIsPadDevice() || XPActiveHomeColumnDelta() != 0) {
+        CGFloat w = self.collectionView ? self.collectionView.bounds.size.width : 0.0;
+        if (w > 100.0 && [self respondsToSelector:@selector(columnCount)]) {
+            NSInteger curCols = ((NSInteger (*)(id, SEL))objc_msgSend)(self, @selector(columnCount));
+            if (curCols >= 1 && [self respondsToSelector:@selector(setColumnCount:)]) {
+                ((void (*)(id, SEL, NSInteger))objc_msgSend)(self, @selector(setColumnCount:), (NSInteger)XPPinchedColumnCountForWidth(w));
+            }
         }
     }
     ((void (*)(id, SEL))orig_XSWaterfall_prepare)(self, _cmd);
@@ -1203,6 +1298,7 @@ static void hook_XSWaterfall_prepare(UICollectionViewLayout *self, SEL _cmd) {
 static IMP orig_XSWaterfall_colForSection = NULL;
 static NSInteger hook_XSWaterfall_colForSection(UICollectionViewLayout *self, SEL _cmd, NSInteger section) {
     NSInteger origCols = ((NSInteger (*)(id, SEL, NSInteger))orig_XSWaterfall_colForSection)(self, _cmd, section);
+    if (!XPIsPadDevice() && XPActiveHomeColumnDelta() == 0) return origCols;
     CGFloat w = self.collectionView ? self.collectionView.bounds.size.width : 0.0;
     if (origCols >= 1 && w > 100.0) {
         return (NSInteger)XPPinchedColumnCountForWidth(w);
@@ -1212,7 +1308,8 @@ static NSInteger hook_XSWaterfall_colForSection(UICollectionViewLayout *self, SE
 
 static IMP orig_XSWaterfall_shouldInvalidate = NULL;
 static BOOL hook_XSWaterfall_shouldInvalidate(UICollectionViewLayout *self, SEL _cmd, CGRect newBounds) {
-    if (self.collectionView && fabs(newBounds.size.width - self.collectionView.bounds.size.width) > 1.0) {
+    if ((XPIsPadDevice() || XPActiveHomeColumnDelta() != 0) &&
+        self.collectionView && fabs(newBounds.size.width - self.collectionView.bounds.size.width) > 1.0) {
         return YES;
     }
     return ((BOOL (*)(id, SEL, CGRect))orig_XSWaterfall_shouldInvalidate)(self, _cmd, newBounds);
@@ -1221,6 +1318,7 @@ static BOOL hook_XSWaterfall_shouldInvalidate(UICollectionViewLayout *self, SEL 
 static IMP orig_MainSearch_colCount = NULL;
 static NSInteger hook_MainSearch_colCount(id self, SEL _cmd, UICollectionView *cv, id layout, NSInteger section) {
     NSInteger origCols = ((NSInteger (*)(id, SEL, id, id, NSInteger))orig_MainSearch_colCount)(self, _cmd, cv, layout, section);
+    if (!XPIsPadDevice() && XPActiveHomeColumnDelta() == 0) return origCols;
     CGFloat w = cv ? cv.bounds.size.width : XPActiveWindowSize().width;
     if (origCols >= 1 && w > 100.0) {
         return (NSInteger)XPPinchedColumnCountForWidth(w);
@@ -1275,38 +1373,41 @@ static void hook_UICollectionView_layoutSubviews(UICollectionView *self, SEL _cm
         pinch.delegate = target;
         [self addGestureRecognizer:pinch];
         objc_setAssociatedObject(self, kXPPinchTargetKey, target, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(self, kXPLastPinchDeltaKey, @(gXPHomeColumnDelta), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(self, kXPLastPinchDeltaKey, @(XPActiveHomeColumnDelta()), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 
     if (isWaterfall) {
         if (XPIsPadDevice() && XPIsAccountSPNContainerView(self.delegate) && self.bounds.size.width > 100.0) {
             XPApplyAccountCollectionBackground(self, self.bounds.size.width > 820.0);
         }
-        CGFloat w = self.bounds.size.width;
-        if (w > 100.0) {
-            NSNumber *prev = objc_getAssociatedObject(self, kXPLastCollectionWidthKey);
-            NSNumber *prevDelta = objc_getAssociatedObject(self, kXPLastPinchDeltaKey);
-            BOOL widthChanged = prev && fabs(prev.doubleValue - w) > 1.0;
-            BOOL deltaChanged = isHomeFeedCV && prevDelta && (prevDelta.integerValue != gXPHomeColumnDelta);
-            if (!prev) {
-                objc_setAssociatedObject(self, kXPLastCollectionWidthKey, @(w), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            }
-            if (widthChanged || deltaChanged) {
-                objc_setAssociatedObject(self, kXPLastCollectionWidthKey, @(w), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                objc_setAssociatedObject(self, kXPLastPinchDeltaKey, @(gXPHomeColumnDelta), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                // Defer layout invalidation to next runloop pass so we never re-dirty inside layoutSubviews.
-                __weak UICollectionView *weakCV = self;
-                BOOL useHomeRelayout = isHomeFeedCV;
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    UICollectionView *cv = weakCV;
-                    if (!cv || !cv.window) return;
-                    if (useHomeRelayout) {
-                        XPRelayoutHomeCollectionView(cv);
-                    } else {
-                        [cv.collectionViewLayout invalidateLayout];
-                        [cv setNeedsLayout];
-                    }
-                });
+        if (XPIsPadDevice() || XPActiveHomeColumnDelta() != 0) {
+            CGFloat w = self.bounds.size.width;
+            if (w > 100.0) {
+                NSInteger curDelta = XPActiveHomeColumnDelta();
+                NSNumber *prev = objc_getAssociatedObject(self, kXPLastCollectionWidthKey);
+                NSNumber *prevDelta = objc_getAssociatedObject(self, kXPLastPinchDeltaKey);
+                BOOL widthChanged = prev && fabs(prev.doubleValue - w) > 1.0;
+                BOOL deltaChanged = isHomeFeedCV && prevDelta && (prevDelta.integerValue != curDelta);
+                if (!prev) {
+                    objc_setAssociatedObject(self, kXPLastCollectionWidthKey, @(w), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
+                if (widthChanged || deltaChanged) {
+                    objc_setAssociatedObject(self, kXPLastCollectionWidthKey, @(w), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    objc_setAssociatedObject(self, kXPLastPinchDeltaKey, @(curDelta), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    // Defer layout invalidation to next runloop pass so we never re-dirty inside layoutSubviews.
+                    __weak UICollectionView *weakCV = self;
+                    BOOL useHomeRelayout = isHomeFeedCV;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        UICollectionView *cv = weakCV;
+                        if (!cv || !cv.window) return;
+                        if (useHomeRelayout) {
+                            XPRelayoutHomeCollectionView(cv);
+                        } else {
+                            [cv.collectionViewLayout invalidateLayout];
+                            [cv setNeedsLayout];
+                        }
+                    });
+                }
             }
         }
     }
@@ -1653,9 +1754,13 @@ static void hook_DXEngine_prefetchTpl(id self, SEL _cmd, id tpl, id data, int wi
 // Hook Installer
 // ---------------------------------------------------------------------------
 void XPInstallStageManagerLayoutHooks(void) {
-    NSInteger savedDelta = [[NSUserDefaults standardUserDefaults] integerForKey:kXPHomeColumnDeltaKey];
-    if (savedDelta >= -4 && savedDelta <= 4) {
-        gXPHomeColumnDelta = savedDelta;
+    NSInteger savedPadDelta = [[NSUserDefaults standardUserDefaults] integerForKey:kXPHomeColumnDeltaKey];
+    if (savedPadDelta >= -4 && savedPadDelta <= 4) {
+        gXPHomeColumnDeltaPad = savedPadDelta;
+    }
+    NSInteger savedPhoneDelta = [[NSUserDefaults standardUserDefaults] integerForKey:kXPPhoneHomeColumnDeltaKey];
+    if (savedPhoneDelta >= -1 && savedPhoneDelta <= 1) {
+        gXPHomeColumnDeltaPhone = savedPhoneDelta;
     }
 
     // 1. Contextual UIScreen bounds

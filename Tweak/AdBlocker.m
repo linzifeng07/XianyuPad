@@ -29,6 +29,44 @@ static BOOL XPStringContainsAdToken(NSString *str) {
     return NO;
 }
 
+static BOOL XPIsAdDictionaryWithDepth(NSDictionary *dict, int depth) {
+    if (![dict isKindOfClass:[NSDictionary class]] || depth > 2) return NO;
+    id adTypeVal = dict[@"adType"];
+    BOOL hasAdType = ([adTypeVal isKindOfClass:[NSString class]] && [(NSString *)adTypeVal length] > 0) ||
+                     ([adTypeVal isKindOfClass:[NSNumber class]] && [(NSNumber *)adTypeVal boolValue]);
+    if (dict[@"mamaAdId"] || dict[@"idle_ad_cid"] || dict[@"adCid"] || dict[@"ad_cid"] ||
+        dict[@"adTrack"] || hasAdType || dict[@"advId"] || dict[@"adInfo"] ||
+        [dict[@"isAd"] boolValue] || [dict[@"isFeedAd"] boolValue]) {
+        return YES;
+    }
+    if (XPStringContainsAdToken(dict[@"sectionBizCode"]) ||
+        XPStringContainsAdToken(dict[@"bizCode"]) ||
+        XPStringContainsAdToken(dict[@"cardType"])) {
+        return YES;
+    }
+    if (depth < 2) {
+        for (NSString *subKey in @[@"ext", @"trackInfo", @"clickParam", @"args", @"utLogMap"]) {
+            id subObj = dict[subKey];
+            if ([subObj isKindOfClass:[NSDictionary class]]) {
+                if ([subKey isEqualToString:@"clickParam"]) {
+                    id impUrls = subObj[@"impUrls"];
+                    id clkUrls = subObj[@"clkUrls"] ?: subObj[@"clickUrls"];
+                    if (([impUrls isKindOfClass:[NSArray class]] && [(NSArray *)impUrls count] > 0) ||
+                        ([clkUrls isKindOfClass:[NSArray class]] && [(NSArray *)clkUrls count] > 0) ||
+                        ([impUrls isKindOfClass:[NSString class]] && [(NSString *)impUrls length] > 0) ||
+                        ([clkUrls isKindOfClass:[NSString class]] && [(NSString *)clkUrls length] > 0)) {
+                        return YES;
+                    }
+                }
+                if (XPIsAdDictionaryWithDepth((NSDictionary *)subObj, depth + 1)) {
+                    return YES;
+                }
+            }
+        }
+    }
+    return NO;
+}
+
 static BOOL XPIsAdBeanWithDepth(id bean, int depth) {
     if (!bean || depth > 2) return NO;
     if ([bean respondsToSelector:@selector(isFeedAd)]) {
@@ -62,40 +100,34 @@ static BOOL XPIsAdBeanWithDepth(id bean, int depth) {
             if (XPStringContainsAdToken(name)) return YES;
         }
     }
+    SEL tplDataSel = NSSelectorFromString(@"templateData");
+    if ([bean respondsToSelector:tplDataSel]) {
+        id tData = ((id (*)(id, SEL))objc_msgSend)(bean, tplDataSel);
+        if ([tData isKindOfClass:[NSDictionary class]] && XPIsAdDictionaryWithDepth((NSDictionary *)tData, depth)) {
+            return YES;
+        }
+    }
+    SEL dxDataSel = NSSelectorFromString(@"dxData");
+    if ([bean respondsToSelector:dxDataSel]) {
+        id dData = ((id (*)(id, SEL))objc_msgSend)(bean, dxDataSel);
+        if ([dData isKindOfClass:[NSDictionary class]] && XPIsAdDictionaryWithDepth((NSDictionary *)dData, depth)) {
+            return YES;
+        }
+    }
     if ([bean respondsToSelector:@selector(ext)]) {
         id ext = ((id (*)(id, SEL))objc_msgSend)(bean, @selector(ext));
-        if ([ext isKindOfClass:[NSDictionary class]]) {
-            if (ext[@"mamaAdId"] || ext[@"adType"] || ext[@"adInfo"] || ext[@"advId"] || [ext[@"isAd"] boolValue]) {
-                return YES;
-            }
+        if ([ext isKindOfClass:[NSDictionary class]] && XPIsAdDictionaryWithDepth((NSDictionary *)ext, depth)) {
+            return YES;
         }
     }
     if ([bean respondsToSelector:@selector(data)]) {
         id data = ((id (*)(id, SEL))objc_msgSend)(bean, @selector(data));
-        if ([data isKindOfClass:[NSDictionary class]]) {
-            if (data[@"mamaAdId"] || data[@"adType"] || data[@"advId"] || data[@"adInfo"] || [data[@"isAd"] boolValue]) {
-                return YES;
-            }
-            id subExt = data[@"ext"];
-            if ([subExt isKindOfClass:[NSDictionary class]]) {
-                if (subExt[@"mamaAdId"] || subExt[@"adType"] || subExt[@"advId"] || subExt[@"adInfo"] || [subExt[@"isAd"] boolValue]) {
-                    return YES;
-                }
-            }
-            id trackInfo = data[@"trackInfo"];
-            if ([trackInfo isKindOfClass:[NSDictionary class]]) {
-                if (trackInfo[@"mamaAdId"] || trackInfo[@"adType"] || trackInfo[@"advId"]) {
-                    return YES;
-                }
-            }
+        if ([data isKindOfClass:[NSDictionary class]] && XPIsAdDictionaryWithDepth((NSDictionary *)data, depth)) {
+            return YES;
         }
     }
     if ([bean isKindOfClass:[NSDictionary class]]) {
-        NSDictionary *dict = (NSDictionary *)bean;
-        if (dict[@"mamaAdId"] || dict[@"adType"] || dict[@"advId"] || dict[@"adInfo"] || [dict[@"isAd"] boolValue]) {
-            return YES;
-        }
-        if (XPStringContainsAdToken(dict[@"sectionBizCode"]) || XPStringContainsAdToken(dict[@"bizCode"])) {
+        if (XPIsAdDictionaryWithDepth((NSDictionary *)bean, depth)) {
             return YES;
         }
     }
@@ -524,9 +556,8 @@ static void hook_FeedsInsert_handler(id self, SEL _cmd, id event, id engine) {
 
 static IMP orig_AwesomeCell_mamaAdID = NULL;
 static id hook_AwesomeCell_mamaAdID(id self, SEL _cmd, id bean) {
-    (void)orig_AwesomeCell_mamaAdID;
-    (void)bean;
-    return nil;
+    if (XPIsAdBean(bean)) return nil;
+    return orig_AwesomeCell_mamaAdID ? ((id (*)(id, SEL, id))orig_AwesomeCell_mamaAdID)(self, _cmd, bean) : nil;
 }
 
 static IMP orig_AwesomeCell_bindBean = NULL;
@@ -637,10 +668,22 @@ static void hook_FY26InnerAdapter_addItemsForSection(id self, SEL _cmd, NSArray 
     ((void (*)(id, SEL, id, NSInteger))orig_FY26InnerAdapter_addItemsForSection)(self, _cmd, clean, section);
 }
 
+static IMP orig_FY26InnerAdapter_sizeForItem = NULL;
+static CGSize hook_FY26InnerAdapter_sizeForItem(id self, SEL _cmd, UICollectionView *cv, UICollectionViewLayout *layout, NSIndexPath *ip) {
+    if (XPIsAdBean(XPAdapterItemAtIndexPath(self, ip))) return CGSizeZero;
+    return ((CGSize (*)(id, SEL, id, id, id))orig_FY26InnerAdapter_sizeForItem)(self, _cmd, cv, layout, ip);
+}
+
 static IMP orig_FY26CrowdAdapter_addItemsForSection = NULL;
 static void hook_FY26CrowdAdapter_addItemsForSection(id self, SEL _cmd, NSArray *items, NSInteger section) {
     NSArray *clean = XPFilterAdItems(items);
     ((void (*)(id, SEL, id, NSInteger))orig_FY26CrowdAdapter_addItemsForSection)(self, _cmd, clean, section);
+}
+
+static IMP orig_FY26CrowdAdapter_sizeForItem = NULL;
+static CGSize hook_FY26CrowdAdapter_sizeForItem(id self, SEL _cmd, UICollectionView *cv, UICollectionViewLayout *layout, NSIndexPath *ip) {
+    if (XPIsAdBean(XPAdapterItemAtIndexPath(self, ip))) return CGSizeZero;
+    return ((CGSize (*)(id, SEL, id, id, id))orig_FY26CrowdAdapter_sizeForItem)(self, _cmd, cv, layout, ip);
 }
 
 static IMP orig_FMCollAdapter_addItem = NULL;
@@ -1255,9 +1298,11 @@ void XPInstallAdBlockerHooks(void) {
 
     Class fy26InnerAdapter = objc_getClass("_TtC8IFMatrix28FY26HomeInnerPageViewAdapter");
     XPHookInstance(fy26InnerAdapter, NSSelectorFromString(@"addItemList:forSection:"), (IMP)hook_FY26InnerAdapter_addItemsForSection, &orig_FY26InnerAdapter_addItemsForSection);
+    XPHookInstance(fy26InnerAdapter, NSSelectorFromString(@"collectionView:layout:sizeForItemAtIndexPath:"), (IMP)hook_FY26InnerAdapter_sizeForItem, &orig_FY26InnerAdapter_sizeForItem);
 
     Class fy26CrowdAdapter = objc_getClass("_TtC8IFMatrix28FY26HomeCrowdPageViewAdapter");
     XPHookInstance(fy26CrowdAdapter, NSSelectorFromString(@"addItemList:forSection:"), (IMP)hook_FY26CrowdAdapter_addItemsForSection, &orig_FY26CrowdAdapter_addItemsForSection);
+    XPHookInstance(fy26CrowdAdapter, NSSelectorFromString(@"collectionView:layout:sizeForItemAtIndexPath:"), (IMP)hook_FY26CrowdAdapter_sizeForItem, &orig_FY26CrowdAdapter_sizeForItem);
 
     // 5. "我的" Promo/Recycle/5-Icon/Community Filtering & Centered iPad Coordination
     Class myCommView = objc_getClass("_TtC8IFMatrix15MyCommunityView");
