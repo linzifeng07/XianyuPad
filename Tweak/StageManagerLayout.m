@@ -569,7 +569,7 @@ static CGFloat XPPrimaryPaneWidthForTotalWidth(CGFloat totalWidth) {
     CGFloat minSecondary = 360.0;
     CGFloat maxPrimary = MAX(minPrimary, totalWidth - minSecondary);
     CGFloat pw = 0.0;
-    if (gXPCustomSplitFraction >= 0.18 && gXPCustomSplitFraction <= 0.72) {
+    if (gXPCustomSplitFraction >= 0.18 && gXPCustomSplitFraction <= 0.88) {
         pw = floor(totalWidth * gXPCustomSplitFraction);
     } else {
         // Default: conversation list occupies the smaller left portion (~28%, 280-360pt),
@@ -592,7 +592,9 @@ static CGFloat XPPrimaryPaneWidthForTotalWidth(CGFloat totalWidth) {
 @property (nonatomic, strong) UIView *pillContainer;
 @property (nonatomic, strong) UIView *pillGrabber;
 @property (nonatomic, assign) CGFloat dragStartPrimaryWidth;
+@property (nonatomic, assign) CGFloat lastDraggedPrimaryWidth;
 @property (nonatomic, assign) BOOL isDragging;
+@property (nonatomic, assign) BOOL inDismissZone;
 @end
 
 @implementation XPSplitDividerView
@@ -734,19 +736,19 @@ static CGFloat XPPrimaryPaneWidthForTotalWidth(CGFloat totalWidth) {
             if (sep) {
                 sep.frame = CGRectMake(pw - 0.5, 0.0, 1.0, bounds.size.height);
             }
-            self.frame = CGRectMake(pw - 14.0, 0.0, 28.0, bounds.size.height);
+            self.frame = CGRectMake(pw - 16.0, 0.0, 32.0, bounds.size.height);
         } else {
             // ParallelViewController fallback
             SEL reloadSel = NSSelectorFromString(@"reloadWithAutoAdjustRightViewController:");
             if ([host respondsToSelector:reloadSel]) {
                 ((void (*)(id, SEL, BOOL))objc_msgSend)(host, reloadSel, NO);
             }
-            self.frame = CGRectMake(pw - 14.0, 0.0, 28.0, bounds.size.height);
+            self.frame = CGRectMake(pw - 16.0, 0.0, 32.0, bounds.size.height);
         }
     };
 
     if (animated) {
-        [UIView animateWithDuration:0.22 delay:0.0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+        [UIView animateWithDuration:0.28 delay:0.0 usingSpringWithDamping:0.84 initialSpringVelocity:0.3 options:UIViewAnimationOptionCurveEaseOut animations:^{
             applyFrames();
             [host.view layoutIfNeeded];
         } completion:nil];
@@ -761,9 +763,20 @@ static CGFloat XPPrimaryPaneWidthForTotalWidth(CGFloat totalWidth) {
     CGFloat totalW = host.view.bounds.size.width;
     if (totalW < 860.0) return;
 
+    CGFloat minPW = 240.0;
+    CGFloat minSecW = 360.0;
+    CGFloat maxSplitPW = MAX(minPW, totalW - minSecW);
+    CGFloat dismissThreshold = totalW - 140.0;
+
+    UINavigationController *secNav = [host respondsToSelector:@selector(secondaryNavigationController)]
+        ? ((id (*)(id, SEL))objc_msgSend)(host, @selector(secondaryNavigationController))
+        : nil;
+
     if (pan.state == UIGestureRecognizerStateBegan) {
         self.dragStartPrimaryWidth = XPPrimaryPaneWidthForTotalWidth(totalW);
+        self.lastDraggedPrimaryWidth = self.dragStartPrimaryWidth;
         self.isDragging = YES;
+        self.inDismissZone = NO;
         [self updateThemeColors];
         [self setNeedsLayout];
         UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
@@ -773,41 +786,78 @@ static CGFloat XPPrimaryPaneWidthForTotalWidth(CGFloat totalWidth) {
         }];
     } else if (pan.state == UIGestureRecognizerStateChanged) {
         CGPoint t = [pan translationInView:host.view];
-        CGFloat minPW = 240.0;
-        CGFloat maxPW = MAX(minPW, totalW - 360.0);
-        CGFloat newPW = floor(self.dragStartPrimaryWidth + t.x);
-        if (newPW < minPW) newPW = minPW;
-        if (newPW > maxPW) newPW = maxPW;
-        gXPCustomSplitFraction = (double)newPW / (double)totalW;
-        [self applySplitPrimaryWidth:newPW animated:NO];
-    } else if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
-        self.isDragging = NO;
-        CGFloat curPW = XPPrimaryPaneWidthForTotalWidth(totalW);
-        CGFloat defaultPW = floor(totalW * 0.28);
-        if (defaultPW < 280.0) defaultPW = 280.0;
-        if (defaultPW > 360.0) defaultPW = 360.0;
-        CGFloat halfPW = floor(totalW * 0.50);
-        BOOL snapped = NO;
-        if (fabs(curPW - defaultPW) <= 14.0) {
-            gXPCustomSplitFraction = 0.0; // snap to default (~28%)
-            curPW = XPPrimaryPaneWidthForTotalWidth(totalW);
-            snapped = YES;
-        } else if (fabs(curPW - halfPW) <= 14.0) {
-            gXPCustomSplitFraction = 0.50;
-            curPW = XPPrimaryPaneWidthForTotalWidth(totalW);
-            snapped = YES;
-        }
-        [[NSUserDefaults standardUserDefaults] setDouble:gXPCustomSplitFraction forKey:kXPSplitPrimaryFractionKey];
-        if (snapped) {
+        CGFloat rawPW = floor(self.dragStartPrimaryWidth + t.x);
+        if (rawPW < minPW) rawPW = minPW;
+        if (rawPW > totalW - 24.0) rawPW = totalW - 24.0;
+        self.lastDraggedPrimaryWidth = rawPW;
+
+        BOOL willDismiss = (rawPW >= dismissThreshold);
+        if (willDismiss != self.inDismissZone) {
+            self.inDismissZone = willDismiss;
             UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
             [haptic impactOccurred];
+            if (secNav && secNav.isViewLoaded) {
+                [UIView animateWithDuration:0.15 animations:^{
+                    secNav.view.alpha = willDismiss ? 0.35 : 1.0;
+                }];
+            }
+        }
+        [self applySplitPrimaryWidth:rawPW animated:NO];
+    } else if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
+        self.isDragging = NO;
+        BOOL shouldDismiss = (pan.state == UIGestureRecognizerStateEnded && self.lastDraggedPrimaryWidth >= dismissThreshold);
+        self.inDismissZone = NO;
+        if (secNav && secNav.isViewLoaded) {
+            secNav.view.alpha = 1.0;
         }
         [self updateThemeColors];
         [self setNeedsLayout];
         [UIView animateWithDuration:0.16 animations:^{
             self.pillContainer.transform = CGAffineTransformIdentity;
         }];
-        [self applySplitPrimaryWidth:curPW animated:snapped];
+
+        if (shouldDismiss) {
+            // Dragged all the way to the far right -> close secondary pane & return to standalone primary view
+            UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+            [haptic impactOccurred];
+            SEL closeSel = NSSelectorFromString(@"closeSecondaryAnimated:");
+            if ([host respondsToSelector:closeSel]) {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(host, closeSel, YES);
+            }
+            return;
+        }
+
+        CGFloat targetPW = self.lastDraggedPrimaryWidth;
+        BOOL animatedBounce = NO;
+        if (targetPW > maxSplitPW) {
+            // Released before far-right dismiss zone -> bounce cleanly to exact minimum secondary chat width
+            targetPW = maxSplitPW;
+            animatedBounce = YES;
+            gXPCustomSplitFraction = (double)targetPW / (double)totalW;
+        } else {
+            if (targetPW < minPW) targetPW = minPW;
+            CGFloat defaultPW = floor(totalW * 0.28);
+            if (defaultPW < 280.0) defaultPW = 280.0;
+            if (defaultPW > 360.0) defaultPW = 360.0;
+            CGFloat halfPW = floor(totalW * 0.50);
+            if (fabs(targetPW - defaultPW) <= 12.0) {
+                gXPCustomSplitFraction = 0.0;
+                targetPW = XPPrimaryPaneWidthForTotalWidth(totalW);
+                animatedBounce = YES;
+            } else if (fabs(targetPW - halfPW) <= 12.0) {
+                gXPCustomSplitFraction = 0.50;
+                targetPW = XPPrimaryPaneWidthForTotalWidth(totalW);
+                animatedBounce = YES;
+            } else {
+                gXPCustomSplitFraction = (double)targetPW / (double)totalW;
+            }
+        }
+        [[NSUserDefaults standardUserDefaults] setDouble:gXPCustomSplitFraction forKey:kXPSplitPrimaryFractionKey];
+        if (animatedBounce) {
+            UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+            [haptic impactOccurred];
+        }
+        [self applySplitPrimaryWidth:targetPW animated:animatedBounce];
         SEL performSel = NSSelectorFromString(@"performPaneLayout");
         if ([host respondsToSelector:performSel]) {
             ((void (*)(id, SEL))objc_msgSend)(host, performSel);
@@ -1066,7 +1116,7 @@ static double hook_FMSplit_preferredFraction(UIViewController *self, SEL _cmd) {
     if (w >= 860.0) {
         return XPPrimaryPaneWidthForTotalWidth(w) / w;
     }
-    return (gXPCustomSplitFraction >= 0.18 && gXPCustomSplitFraction <= 0.72) ? gXPCustomSplitFraction : 0.28;
+    return (gXPCustomSplitFraction >= 0.18 && gXPCustomSplitFraction <= 0.88) ? gXPCustomSplitFraction : 0.28;
 }
 
 static IMP orig_FMSplit_minPrimaryWidth = NULL;
@@ -2521,7 +2571,7 @@ void XPInstallStageManagerLayoutHooks(void) {
         gXPHomeColumnDeltaPhone = savedPhoneDelta;
     }
     double savedSplitFrac = [[NSUserDefaults standardUserDefaults] doubleForKey:kXPSplitPrimaryFractionKey];
-    if (savedSplitFrac >= 0.18 && savedSplitFrac <= 0.72) {
+    if (savedSplitFrac >= 0.18 && savedSplitFrac <= 0.88) {
         gXPCustomSplitFraction = savedSplitFrac;
     }
 
