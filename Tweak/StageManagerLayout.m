@@ -979,11 +979,13 @@ static BOOL XPIsMessageDetailTargetURL(NSURL *url) {
 static void XPSyncSplitDividerForHost(UIViewController *self);
 
 static BOOL XPViewControllerContainsFlutter(UIViewController *vc, int depth) {
-    if (!vc || depth > 5) return NO;
-    Class flutterCls = objc_getClass("FlutterViewController");
-    if (flutterCls && [vc isKindOfClass:flutterCls]) return YES;
+    if (!vc || depth > 3) return NO;
     NSString *cls = NSStringFromClass([vc class]);
-    if ([cls containsString:@"Flutter"] || [cls containsString:@"FBFlutter"]) return YES;
+    // Native Detail containers (XDetailAdaptiveViewController / XDetailViewController) are NEVER
+    // pure Flutter pages and work cleanly in FMSplitHostViewController + Chat.
+    if ([cls containsString:@"XDetail"] || [cls containsString:@"Detail"]) {
+        return NO;
+    }
     if ([vc isKindOfClass:[UITabBarController class]]) {
         UIViewController *sel = ((UITabBarController *)vc).selectedViewController;
         return XPViewControllerContainsFlutter(sel, depth + 1);
@@ -992,9 +994,9 @@ static BOOL XPViewControllerContainsFlutter(UIViewController *vc, int depth) {
         UIViewController *top = ((UINavigationController *)vc).topViewController;
         return XPViewControllerContainsFlutter(top, depth + 1);
     }
-    for (UIViewController *child in vc.childViewControllers) {
-        if (XPViewControllerContainsFlutter(child, depth + 1)) return YES;
-    }
+    Class flutterCls = objc_getClass("FlutterViewController");
+    if (flutterCls && [vc isKindOfClass:flutterCls]) return YES;
+    if ([cls containsString:@"FBFlutter"] || [cls containsString:@"XFlutterViewController"]) return YES;
     return NO;
 }
 
