@@ -878,28 +878,19 @@ static BOOL hook_FMSplitEnv_resolveFrames(id self, SEL _cmd, UIView *view, doubl
 
 static BOOL XPIsMessageListSourceVC(UIViewController *vc) {
     if (!vc) return NO;
-    NSString *cls = NSStringFromClass([vc class]);
-    if ([cls containsString:@"ConversationList"] ||
-        [cls containsString:@"ListMessage"] ||
-        [cls containsString:@"MessageCenter"] ||
-        [cls containsString:@"MessageTab"]) {
+    // When on the Messages tab, rootNav.topViewController is FMTabBarViewController (a UITabBarController).
+    if ([vc isKindOfClass:[UITabBarController class]]) {
         return YES;
     }
-    // Check Flutter-based Messages tab root (fleamarket://message?flutter=true)
-    if ([vc isKindOfClass:objc_getClass("FlutterViewController")]) {
-        UIViewController *p = vc.parentViewController;
-        while (p) {
-            if ([p isKindOfClass:[UITabBarController class]]) {
-                UITabBarController *tbc = (UITabBarController *)p;
-                NSUInteger idx = tbc.selectedIndex;
-                // In Xianyu bottom tab bar, index 3 (4th tab) is 消息
-                if (idx == 3 || (tbc.viewControllers.count >= 4 && idx == tbc.viewControllers.count - 2)) {
-                    return YES;
-                }
-                break;
-            }
-            p = p.parentViewController;
-        }
+    NSString *cls = NSStringFromClass([vc class]);
+    if ([cls containsString:@"TabBar"] ||
+        [cls containsString:@"FMRootViewController"] ||
+        [cls containsString:@"ConversationList"] ||
+        [cls containsString:@"ListMessage"] ||
+        [cls containsString:@"MessageCenter"] ||
+        [cls containsString:@"MessageTab"] ||
+        [vc isKindOfClass:objc_getClass("FlutterViewController")]) {
+        return YES;
     }
     return NO;
 }
@@ -914,9 +905,16 @@ static BOOL XPIsMessageDetailTargetURL(NSURL *url) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         sChatHosts = [NSSet setWithArray:@[
+            @"x_chat",
             @"chat_message",
             @"message_chat",
             @"custom_chat",
+            @"biz_custom_chat",
+            @"notice_message_page",
+            @"notice_message_page2",
+            @"serve_sessions_page",
+            @"serve_sessions_page2",
+            @"message_session_group",
             @"message_secondary_page",
             @"message_system",
             @"message_comment",
@@ -925,7 +923,11 @@ static BOOL XPIsMessageDetailTargetURL(NSURL *url) {
             @"msg_action"
         ]];
     });
-    return [sChatHosts containsObject:host];
+    if ([sChatHosts containsObject:host]) return YES;
+    if ([host containsString:@"chat"] && ![host containsString:@"setting"] && ![host containsString:@"debug"]) {
+        return YES;
+    }
+    return NO;
 }
 
 static IMP orig_FMSplitRouter_ruleForSource = NULL;
@@ -989,9 +991,7 @@ static BOOL hook_FMSplit_resolvePrimarySecondary(UIViewController *self, SEL _cm
     return origRes;
 }
 
-static IMP orig_FMSplit_performPaneLayout = NULL;
-static void hook_FMSplit_performPaneLayout(UIViewController *self, SEL _cmd) {
-    ((void (*)(id, SEL))orig_FMSplit_performPaneLayout)(self, _cmd);
+static void XPSyncSplitDividerForHost(UIViewController *self) {
     if (!XPIsPadDevice() || !self.isViewLoaded) return;
     CGRect bounds = self.view.bounds;
     UINavigationController *priNav = [self respondsToSelector:@selector(primaryNavigationController)]
@@ -1000,11 +1000,49 @@ static void hook_FMSplit_performPaneLayout(UIViewController *self, SEL _cmd) {
     UINavigationController *secNav = [self respondsToSelector:@selector(secondaryNavigationController)]
         ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(secondaryNavigationController))
         : nil;
-    BOOL dual = (bounds.size.width >= 860.0 && secNav && secNav.isViewLoaded && !secNav.view.hidden && secNav.viewControllers.count > 0);
-    CGFloat splitX = (dual && priNav && priNav.isViewLoaded)
+    UIView *sep = [self respondsToSelector:@selector(separatorView)]
+        ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(separatorView))
+        : nil;
+    BOOL dual = (bounds.size.width >= 860.0 &&
+                 ((sep && !sep.hidden) ||
+                  (secNav && secNav.isViewLoaded && !secNav.view.hidden && secNav.viewControllers.count > 0)));
+    CGFloat splitX = (dual && priNav && priNav.isViewLoaded && priNav.view.frame.size.width > 100.0)
         ? CGRectGetMaxX(priNav.view.frame)
         : XPPrimaryPaneWidthForTotalWidth(bounds.size.width);
     XPUpdateSplitDividerInHost(self, dual, splitX);
+}
+
+static IMP orig_FMSplit_performPaneLayout = NULL;
+static void hook_FMSplit_performPaneLayout(UIViewController *self, SEL _cmd) {
+    ((void (*)(id, SEL))orig_FMSplit_performPaneLayout)(self, _cmd);
+    XPSyncSplitDividerForHost(self);
+}
+
+static IMP orig_FMSplit_viewDidLayout = NULL;
+static void hook_FMSplit_viewDidLayout(UIViewController *self, SEL _cmd) {
+    ((void (*)(id, SEL))orig_FMSplit_viewDidLayout)(self, _cmd);
+    XPSyncSplitDividerForHost(self);
+}
+
+static IMP orig_FMRoot_tabBarDidSelect = NULL;
+static void hook_FMRoot_tabBarDidSelect(UIViewController *self, SEL _cmd, id tabBar, NSInteger index) {
+    ((void (*)(id, SEL, id, NSInteger))orig_FMRoot_tabBarDidSelect)(self, _cmd, tabBar, index);
+    if (!XPIsPadDevice()) return;
+    // If switching tabs while rootNav has an active Messages split host, close the secondary chat pane
+    // so non-Messages tabs (首页 / 同城 / 我的) immediately return to full width.
+    UINavigationController *rootNav = [self respondsToSelector:@selector(rootNav)]
+        ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(rootNav))
+        : nil;
+    if (rootNav && [rootNav isKindOfClass:[UINavigationController class]]) {
+        for (UIViewController *vc in rootNav.viewControllers) {
+            if ([NSStringFromClass([vc class]) isEqualToString:@"FMSplitHostViewController"]) {
+                SEL closeSel = NSSelectorFromString(@"closeSecondaryAnimated:");
+                if ([vc respondsToSelector:closeSel] && XPHasActiveSplitSecondaryInVC(vc)) {
+                    ((void (*)(id, SEL, BOOL))objc_msgSend)(vc, closeSel, NO);
+                }
+            }
+        }
+    }
 }
 
 static IMP orig_FMSplit_preferredFraction = NULL;
@@ -1092,6 +1130,24 @@ static CGRect hook_Parallel_rightViewFrame(UIViewController *self, SEL _cmd) {
 // ---------------------------------------------------------------------------
 static const void *kXPHiddenDupBackKey = &kXPHiddenDupBackKey;
 
+static BOOL XPIsXDetailInsideSideNav(UIView *v) {
+    UIView *cur = v;
+    while (cur) {
+        if ([NSStringFromClass([cur class]) containsString:@"XDetailSideNavigationView"]) {
+            return YES;
+        }
+        cur = cur.superview;
+    }
+    return NO;
+}
+
+static BOOL XPIsXDetailAppBarButton(UIView *v) {
+    if (!v) return NO;
+    NSString *cls = NSStringFromClass([v class]);
+    return ([cls containsString:@"AppBarImageItemView"] ||
+            [cls containsString:@"PCAppBarImageItemView"]);
+}
+
 static BOOL XPIsXDetailBackButtonCandidate(UIView *v) {
     if (!v) return NO;
     NSString *cls = NSStringFromClass([v class]);
@@ -1103,11 +1159,15 @@ static BOOL XPIsXDetailBackButtonCandidate(UIView *v) {
         [v isKindOfClass:[UIButton class]]) {
         return YES;
     }
+    // XDetailSideNavigationView draws a thin gray "chevron.left" SF Symbol on a UIImageView
+    if ([v isKindOfClass:[UIImageView class]] && XPIsXDetailInsideSideNav(v)) {
+        return YES;
+    }
     return NO;
 }
 
 static void XPCollectTopLeftBackCandidates(UIView *view, UIView *rootView, NSMutableArray<UIView *> *out, int depth) {
-    if (!view || depth > 10) return;
+    if (!view || depth > 12) return;
     if (view != rootView) {
         NSString *cls = NSStringFromClass([view class]);
         if ([cls containsString:@"AppBarSearchBar"] ||
@@ -1116,16 +1176,15 @@ static void XPCollectTopLeftBackCandidates(UIView *view, UIView *rootView, NSMut
             return;
         }
         BOOL wasHiddenByUs = [objc_getAssociatedObject(view, kXPHiddenDupBackKey) boolValue];
-        if (!wasHiddenByUs && (view.hidden || view.alpha < 0.12)) {
+        if (!wasHiddenByUs && (view.hidden || view.alpha < 0.08)) {
             return;
         }
         CGRect rect = [view convertRect:view.bounds toView:rootView];
-        if (rect.size.width >= 12.0 && rect.size.width <= 58.0 &&
-            rect.size.height >= 12.0 && rect.size.height <= 58.0 &&
-            rect.origin.x >= -6.0 && rect.origin.x < 68.0 &&
-            rect.origin.y >= 0.0 && rect.origin.y < 110.0 &&
+        if (rect.size.width >= 10.0 && rect.size.width <= 60.0 &&
+            rect.size.height >= 10.0 && rect.size.height <= 60.0 &&
+            rect.origin.x >= -8.0 && rect.origin.x < 76.0 &&
+            rect.origin.y >= 0.0 && rect.origin.y < 115.0 &&
             XPIsXDetailBackButtonCandidate(view)) {
-            // Skip if an ancestor is already collected
             BOOL hasAncestor = NO;
             for (UIView *existing in out) {
                 if ([view isDescendantOfView:existing]) {
@@ -1150,20 +1209,35 @@ static void XPDeduplicateXDetailBackButtons(UIView *rootView) {
     XPCollectTopLeftBackCandidates(rootView, rootView, candidates, 0);
     if (candidates.count == 0) return;
 
-    // First restore any previously hidden-by-us candidate so we re-evaluate cleanly
+    // Restore any previously hidden-by-us candidate so we re-evaluate cleanly after scroll/layout changes
     NSMutableArray<UIView *> *active = [NSMutableArray array];
+    BOOL hasVisibleAppBarBack = NO;
     for (UIView *v in candidates) {
         if ([objc_getAssociatedObject(v, kXPHiddenDupBackKey) boolValue]) {
             v.hidden = NO;
             objc_setAssociatedObject(v, kXPHiddenDupBackKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
-        if (!v.hidden && v.alpha >= 0.12) {
+        if (!v.hidden && v.alpha >= 0.08) {
             [active addObject:v];
+            if (XPIsXDetailAppBarButton(v)) {
+                hasVisibleAppBarBack = YES;
+            }
         }
     }
     if (active.count < 2) return;
 
-    // Keep the frontmost (last in subview draw order, highest alpha) button in each overlapping cluster
+    // If AppBar already renders its bold black back button at top-left, hide XDetailSideNavigationView's
+    // overlapping thin gray chevron.left icon so only one crisp "<" remains.
+    if (hasVisibleAppBarBack) {
+        for (UIView *v in active) {
+            if (XPIsXDetailInsideSideNav(v) && !XPIsXDetailAppBarButton(v)) {
+                v.hidden = YES;
+                objc_setAssociatedObject(v, kXPHiddenDupBackKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+        }
+    }
+
+    // Deduplicate any remaining overlapping top-left back buttons (keep frontmost AppBar button)
     for (NSInteger i = (NSInteger)active.count - 1; i >= 0; i--) {
         UIView *keeper = active[i];
         if (keeper.hidden) continue;
@@ -1174,7 +1248,7 @@ static void XPDeduplicateXDetailBackButtons(UIView *rootView) {
             CGRect orRect = [other convertRect:other.bounds toView:rootView];
             CGFloat dx = fabs(CGRectGetMidX(kr) - CGRectGetMidX(orRect));
             CGFloat dy = fabs(CGRectGetMidY(kr) - CGRectGetMidY(orRect));
-            if (dx < 32.0 && dy < 24.0) {
+            if (dx < 40.0 && dy < 28.0) {
                 other.hidden = YES;
                 objc_setAssociatedObject(other, kXPHiddenDupBackKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
@@ -1183,26 +1257,49 @@ static void XPDeduplicateXDetailBackButtons(UIView *rootView) {
 }
 
 static UIView *XPFindXDetailRootViewFromView(UIView *view) {
+    // Walk UP to the outermost XDetailAdaptiveViewController (which owns BOTH XDetailViewController
+    // and XDetailSideNavigationView), falling back to XDetailViewController if standalone.
+    UIView *best = nil;
     UIResponder *r = view;
     while (r) {
         if ([r isKindOfClass:[UIViewController class]]) {
             NSString *cls = NSStringFromClass([r class]);
-            if ([cls isEqualToString:@"XDetailViewController"] ||
-                [cls isEqualToString:@"XDetailAdaptiveViewController"]) {
+            if ([cls isEqualToString:@"XDetailAdaptiveViewController"]) {
                 UIViewController *vc = (UIViewController *)r;
-                return vc.isViewLoaded ? vc.view : nil;
+                if (vc.isViewLoaded) best = vc.view;
+            } else if ([cls isEqualToString:@"XDetailViewController"] && !best) {
+                UIViewController *vc = (UIViewController *)r;
+                if (vc.isViewLoaded) best = vc.view;
             }
         }
         r = r.nextResponder;
     }
-    return nil;
+    return best;
 }
 
 static IMP orig_XDetailVC_viewDidLayout = NULL;
 static void hook_XDetailVC_viewDidLayout(UIViewController *self, SEL _cmd) {
     ((void (*)(id, SEL))orig_XDetailVC_viewDidLayout)(self, _cmd);
     if (self.isViewLoaded) {
+        UIView *root = XPFindXDetailRootViewFromView(self.view) ?: self.view;
+        XPDeduplicateXDetailBackButtons(root);
+    }
+}
+
+static IMP orig_XDetailAdaptiveVC_viewDidLayout = NULL;
+static void hook_XDetailAdaptiveVC_viewDidLayout(UIViewController *self, SEL _cmd) {
+    ((void (*)(id, SEL))orig_XDetailAdaptiveVC_viewDidLayout)(self, _cmd);
+    if (self.isViewLoaded) {
         XPDeduplicateXDetailBackButtons(self.view);
+    }
+}
+
+static IMP orig_XDetailSideNav_layoutSubviews = NULL;
+static void hook_XDetailSideNav_layoutSubviews(UIView *self, SEL _cmd) {
+    ((void (*)(id, SEL))orig_XDetailSideNav_layoutSubviews)(self, _cmd);
+    UIView *detailRoot = XPFindXDetailRootViewFromView(self) ?: self.superview;
+    if (detailRoot) {
+        XPDeduplicateXDetailBackButtons(detailRoot);
     }
 }
 
@@ -2400,10 +2497,12 @@ void XPInstallStageManagerLayoutHooks(void) {
     }
     XPHookInstance(fmSplit, NSSelectorFromString(@"resolvePrimaryFrame:secondaryFrame:"), (IMP)hook_FMSplit_resolvePrimarySecondary, &orig_FMSplit_resolvePrimarySecondary);
     XPHookInstance(fmSplit, NSSelectorFromString(@"performPaneLayout"), (IMP)hook_FMSplit_performPaneLayout, &orig_FMSplit_performPaneLayout);
+    XPHookInstance(fmSplit, @selector(viewDidLayoutSubviews), (IMP)hook_FMSplit_viewDidLayout, &orig_FMSplit_viewDidLayout);
     XPHookInstance(fmSplit, NSSelectorFromString(@"preferredPrimaryWidthFraction"), (IMP)hook_FMSplit_preferredFraction, &orig_FMSplit_preferredFraction);
     XPHookInstance(fmSplit, NSSelectorFromString(@"minimumPrimaryWidth"), (IMP)hook_FMSplit_minPrimaryWidth, &orig_FMSplit_minPrimaryWidth);
     XPHookInstance(fmSplit, NSSelectorFromString(@"configurePrimaryWidthFraction:showsTargetWhenSinglePage:reservesTargetHeaderTopInset:"), (IMP)hook_FMSplit_configureFraction, &orig_FMSplit_configureFraction);
     XPHookInstance(fmSplit, @selector(supportedInterfaceOrientations), (IMP)hook_FMSplit_orientations, &orig_FMSplit_orientations);
+    XPHookInstance(fmRoot, NSSelectorFromString(@"tabBar:didSelectAtIndex:"), (IMP)hook_FMRoot_tabBarDidSelect, &orig_FMRoot_tabBarDidSelect);
 
     Class fmSplitEnv = objc_getClass("FMSplitEnvironment");
     XPHookClass(fmSplitEnv, NSSelectorFromString(@"allowsSplitForView:"), (IMP)hook_FMSplitEnv_allowsSplit, &orig_FMSplitEnv_allowsSplit);
@@ -2423,6 +2522,10 @@ void XPInstallStageManagerLayoutHooks(void) {
     // 4b. Item Detail Duplicate Back Arrow Fix
     Class xDetailVC = objc_getClass("XDetailViewController");
     XPHookInstance(xDetailVC, @selector(viewDidLayoutSubviews), (IMP)hook_XDetailVC_viewDidLayout, &orig_XDetailVC_viewDidLayout);
+    Class xDetailAdaptiveVC = objc_getClass("XDetailAdaptiveViewController");
+    XPHookInstance(xDetailAdaptiveVC, @selector(viewDidLayoutSubviews), (IMP)hook_XDetailAdaptiveVC_viewDidLayout, &orig_XDetailAdaptiveVC_viewDidLayout);
+    Class xDetailSideNav = objc_getClass("_TtC7XDetail25XDetailSideNavigationView");
+    XPHookInstance(xDetailSideNav, @selector(layoutSubviews), (IMP)hook_XDetailSideNav_layoutSubviews, &orig_XDetailSideNav_layoutSubviews);
     Class xDetailAppBar = objc_getClass("_TtC7XDetail17AppBarContentView");
     XPHookInstance(xDetailAppBar, @selector(layoutSubviews), (IMP)hook_XDetailAppBar_layoutSubviews, &orig_XDetailAppBar_layoutSubviews);
     Class xDetailGradAppBar = objc_getClass("_TtC7XDetail25GradientAppBarContentView");
