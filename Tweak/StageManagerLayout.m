@@ -1269,6 +1269,18 @@ static void XPUpdateFlutterFocusAfterResize(UIViewController *host) {
     }
 }
 
+static CGFloat XPFixedMessagesPrimaryWidthForTotalWidth(CGFloat totalWidth) {
+    if (totalWidth <= 0.0) return 300.0;
+    // Fixed small conversation list (~28%, 280-340pt) on the left, large chat (~72%, >= 540pt) on the right.
+    CGFloat pw = floor(totalWidth * 0.28);
+    if (pw < 280.0) pw = 280.0;
+    if (pw > 340.0) pw = 340.0;
+    if (totalWidth - pw < 540.0) {
+        pw = MAX(260.0, totalWidth - 540.0);
+    }
+    return pw;
+}
+
 static BOOL XPIsMessagesTabRootVC(UIViewController *vc) {
     if (!vc) return NO;
     if ([vc isKindOfClass:[UITabBarController class]]) return YES;
@@ -1277,6 +1289,16 @@ static BOOL XPIsMessagesTabRootVC(UIViewController *vc) {
             [cls containsString:@"ConversationList"] ||
             [cls containsString:@"ListMessage"] ||
             [cls containsString:@"MessageCenter"]);
+}
+
+static BOOL XPIsMessagesSplitHost(UIViewController *host) {
+    if (!host) return NO;
+    if (XPGetSplitFocusCoordinator(host, NO) != nil) return YES;
+    if ([host respondsToSelector:@selector(primaryNavigationController)]) {
+        UINavigationController *pri = ((id (*)(id, SEL))objc_msgSend)(host, @selector(primaryNavigationController));
+        if (pri && XPIsMessagesTabRootVC(pri.topViewController)) return YES;
+    }
+    return NO;
 }
 
 static IMP orig_FMSplitRouter_tryPush = NULL;
@@ -1317,7 +1339,7 @@ static BOOL hook_FMSplitRouter_tryPush(id self, SEL _cmd, UIViewController *targ
             if ([hostCls instancesRespondToSelector:initPriSel]) {
                 CGFloat w = fromNav.view.bounds.size.width;
                 CGFloat h = fromNav.view.bounds.size.height;
-                CGFloat pw = XPPrimaryPaneWidthForTotalWidth(w);
+                CGFloat pw = XPFixedMessagesPrimaryWidthForTotalWidth(w);
 
                 UIViewController *splitHost = ((id (*)(id, SEL, id))objc_msgSend)([hostCls alloc], initPriSel, primaryRoot);
                 if (splitHost) {
@@ -1394,7 +1416,9 @@ static BOOL hook_FMSplit_resolvePrimarySecondary(UIViewController *self, SEL _cm
         ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(secondaryNavigationController))
         : nil;
     if ((origRes || (secNav && secNav.viewControllers.count > 0)) && primaryFrame && secondaryFrame) {
-        CGFloat pw = XPPrimaryPaneWidthForTotalWidth(bounds.size.width);
+        CGFloat pw = XPIsMessagesSplitHost(self)
+            ? XPFixedMessagesPrimaryWidthForTotalWidth(bounds.size.width)
+            : XPPrimaryPaneWidthForTotalWidth(bounds.size.width);
         *primaryFrame = CGRectMake(0.0, 0.0, pw, bounds.size.height);
         *secondaryFrame = CGRectMake(pw, 0.0, bounds.size.width - pw, bounds.size.height);
         return YES;
@@ -1417,10 +1441,13 @@ static void XPSyncSplitDividerForHost(UIViewController *self) {
     BOOL dual = (bounds.size.width >= 860.0 &&
                  ((sep && !sep.hidden) ||
                   (secNav && secNav.isViewLoaded && !secNav.view.hidden && secNav.viewControllers.count > 0)));
+    BOOL isMsgSplit = XPIsMessagesSplitHost(self);
     CGFloat splitX = (dual && priNav && priNav.isViewLoaded && priNav.view.frame.size.width > 100.0)
         ? CGRectGetMaxX(priNav.view.frame)
-        : XPPrimaryPaneWidthForTotalWidth(bounds.size.width);
-    XPUpdateSplitDividerInHost(self, dual, splitX);
+        : (isMsgSplit ? XPFixedMessagesPrimaryWidthForTotalWidth(bounds.size.width) : XPPrimaryPaneWidthForTotalWidth(bounds.size.width));
+    // Messages split uses fixed small-left / large-right ratio without draggable handle;
+    // Native + Flutter split (e.g. XDetail -> 聊一聊) keeps the seamless draggable divider.
+    XPUpdateSplitDividerInHost(self, (dual && !isMsgSplit), splitX);
     XPSplitFlutterFocusCoordinator *coord = XPGetSplitFocusCoordinator(self, NO);
     if (coord) {
         [coord syncCoversForDualPane:dual];
@@ -1468,9 +1495,12 @@ static double hook_FMSplit_preferredFraction(UIViewController *self, SEL _cmd) {
     }
     CGFloat w = self.isViewLoaded ? self.view.bounds.size.width : XPActiveWindowSize().width;
     if (w >= 860.0) {
-        return XPPrimaryPaneWidthForTotalWidth(w) / w;
+        CGFloat pw = XPIsMessagesSplitHost(self)
+            ? XPFixedMessagesPrimaryWidthForTotalWidth(w)
+            : XPPrimaryPaneWidthForTotalWidth(w);
+        return pw / w;
     }
-    return (gXPCustomSplitFraction >= 0.18 && gXPCustomSplitFraction <= 0.88) ? gXPCustomSplitFraction : 0.28;
+    return XPIsMessagesSplitHost(self) ? 0.28 : ((gXPCustomSplitFraction >= 0.18 && gXPCustomSplitFraction <= 0.88) ? gXPCustomSplitFraction : 0.28);
 }
 
 static IMP orig_FMSplit_minPrimaryWidth = NULL;
