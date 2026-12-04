@@ -586,7 +586,7 @@ static CGFloat XPPrimaryPaneWidthForTotalWidth(CGFloat totalWidth) {
     return pw;
 }
 
-@interface XPSplitDividerView : UIView
+@interface XPSplitDividerView : UIView <UIGestureRecognizerDelegate>
 @property (nonatomic, weak) UIViewController *hostVC;
 @property (nonatomic, strong) UIView *hairlineView;
 @property (nonatomic, strong) UIView *pillContainer;
@@ -598,7 +598,7 @@ static CGFloat XPPrimaryPaneWidthForTotalWidth(CGFloat totalWidth) {
 @implementation XPSplitDividerView
 
 - (instancetype)initWithHostVC:(UIViewController *)hostVC {
-    self = [super initWithFrame:CGRectMake(0, 0, 28.0, 200.0)];
+    self = [super initWithFrame:CGRectMake(0, 0, 32.0, 200.0)];
     if (self) {
         _hostVC = hostVC;
         self.backgroundColor = [UIColor clearColor];
@@ -612,12 +612,12 @@ static CGFloat XPPrimaryPaneWidthForTotalWidth(CGFloat totalWidth) {
 
         // Mimic iPadOS Split View vertical capsule divider grabber
         _pillContainer = [[UIView alloc] init];
-        _pillContainer.layer.cornerRadius = 7.0;
+        _pillContainer.layer.cornerRadius = 8.0;
         _pillContainer.layer.borderWidth = 0.5;
         _pillContainer.layer.shadowColor = [UIColor blackColor].CGColor;
-        _pillContainer.layer.shadowOpacity = 0.14f;
+        _pillContainer.layer.shadowOpacity = 0.16f;
         _pillContainer.layer.shadowOffset = CGSizeMake(0.0, 1.0);
-        _pillContainer.layer.shadowRadius = 4.0;
+        _pillContainer.layer.shadowRadius = 4.5;
         _pillContainer.userInteractionEnabled = NO;
         [self addSubview:_pillContainer];
 
@@ -630,6 +630,8 @@ static CGFloat XPPrimaryPaneWidthForTotalWidth(CGFloat totalWidth) {
 
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
         pan.maximumNumberOfTouches = 1;
+        pan.cancelsTouchesInView = YES;
+        pan.delegate = self;
         [self addGestureRecognizer:pan];
 
         UITapGestureRecognizer *doubleTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleDoubleTap:)];
@@ -637,6 +639,19 @@ static CGFloat XPPrimaryPaneWidthForTotalWidth(CGFloat totalWidth) {
         [self addGestureRecognizer:doubleTap];
     }
     return self;
+}
+
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    if ([gestureRecognizer isKindOfClass:[UIPanGestureRecognizer class]]) {
+        CGPoint v = [(UIPanGestureRecognizer *)gestureRecognizer velocityInView:self.superview];
+        return fabs(v.x) >= fabs(v.y) * 0.4;
+    }
+    return YES;
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    (void)gestureRecognizer; (void)otherGestureRecognizer;
+    return NO;
 }
 
 - (void)updateThemeColors {
@@ -680,8 +695,8 @@ static CGFloat XPPrimaryPaneWidthForTotalWidth(CGFloat totalWidth) {
     CGFloat px = 1.0 / MAX(1.0, self.window ? self.window.screen.scale : 2.0);
     CGFloat lineW = self.isDragging ? 2.0 : MAX(px, 1.0);
     self.hairlineView.frame = CGRectMake((w - lineW) * 0.5, 0.0, lineW, h);
-    CGFloat pillW = 14.0;
-    CGFloat pillH = 50.0;
+    CGFloat pillW = 16.0;
+    CGFloat pillH = 54.0;
     self.pillContainer.frame = CGRectMake((w - pillW) * 0.5, floor((h - pillH) * 0.5), pillW, pillH);
     self.pillGrabber.frame = CGRectMake((pillW - 4.0) * 0.5, (pillH - 28.0) * 0.5, 4.0, 28.0);
 }
@@ -836,7 +851,7 @@ static void XPUpdateSplitDividerInHost(UIViewController *host, BOOL showDualPane
         [host.view addSubview:divider];
     }
     divider.hidden = NO;
-    CGRect targetFrame = CGRectMake(splitX - 14.0, 0.0, 28.0, host.view.bounds.size.height);
+    CGRect targetFrame = CGRectMake(splitX - 16.0, 0.0, 32.0, host.view.bounds.size.height);
     if (!CGRectEqualToRect(divider.frame, targetFrame)) {
         divider.frame = targetFrame;
     }
@@ -928,6 +943,71 @@ static BOOL XPIsMessageDetailTargetURL(NSURL *url) {
         return YES;
     }
     return NO;
+}
+
+static void XPSyncSplitDividerForHost(UIViewController *self);
+
+static IMP orig_FMSplitRouter_tryPush = NULL;
+static BOOL hook_FMSplitRouter_tryPush(id self, SEL _cmd, UIViewController *targetVC, UINavigationController *fromNav, NSURL *routeURL, NSDictionary *routeQuery, BOOL animated) {
+    // Stock FMSplitRouter.tryPushViewController: aborts whenever fromNav.viewControllers.count < 2
+    // (0x102dfa410), which prevented the Messages tab (count == 1, topVC == FMTabBarViewController)
+    // from ever entering FMSplitHostViewController. Handle root-level Messages -> Chat splits directly.
+    if (XPIsPadDevice() && targetVC && fromNav && fromNav.isViewLoaded &&
+        fromNav.view.bounds.size.width >= 860.0 && XPIsMessageDetailTargetURL(routeURL)) {
+        // 1) Check if fromNav is already owned by or displaying an FMSplitHostViewController
+        UIViewController *existingHost = nil;
+        Class hostCls = objc_getClass("FMSplitHostViewController");
+        if (hostCls) {
+            SEL hostForSel = NSSelectorFromString(@"hostForViewController:");
+            if ([hostCls respondsToSelector:hostForSel]) {
+                existingHost = ((id (*)(id, SEL, id))objc_msgSend)(hostCls, hostForSel, fromNav);
+            }
+            if (!existingHost && [fromNav.topViewController isKindOfClass:hostCls]) {
+                existingHost = fromNav.topViewController;
+            }
+        }
+        if (existingHost) {
+            SEL showSecSel = NSSelectorFromString(@"showSecondaryViewController:animated:");
+            if ([existingHost respondsToSelector:showSecSel]) {
+                ((void (*)(id, SEL, id, BOOL))objc_msgSend)(existingHost, showSecSel, targetVC, animated);
+                XPSyncSplitDividerForHost(existingHost);
+                return YES;
+            }
+        }
+        // 2) Root tab bar (count == 1) on Messages tab -> wrap in FMSplitHostViewController
+        if (fromNav.viewControllers.count == 1 && XPIsMessageListSourceVC(fromNav.topViewController) && hostCls) {
+            UIViewController *primaryRoot = fromNav.topViewController;
+            SEL initPriSel = NSSelectorFromString(@"initWithPrimaryViewController:");
+            if ([hostCls instancesRespondToSelector:initPriSel]) {
+                UIViewController *splitHost = ((id (*)(id, SEL, id))objc_msgSend)([hostCls alloc], initPriSel, primaryRoot);
+                if (splitHost) {
+                    CGFloat w = fromNav.view.bounds.size.width;
+                    double frac = (double)XPPrimaryPaneWidthForTotalWidth(w) / (double)w;
+                    SEL setDrawerSel = NSSelectorFromString(@"setFm_drawerPresentation:");
+                    if ([splitHost respondsToSelector:setDrawerSel]) {
+                        ((void (*)(id, SEL, BOOL))objc_msgSend)(splitHost, setDrawerSel, NO);
+                    }
+                    SEL setMinPri = NSSelectorFromString(@"setMinimumPrimaryWidth:");
+                    SEL setMinSec = NSSelectorFromString(@"setMinimumSecondaryWidth:");
+                    SEL cfgSel = NSSelectorFromString(@"configurePrimaryWidthFraction:showsTargetWhenSinglePage:reservesTargetHeaderTopInset:");
+                    if ([splitHost respondsToSelector:setMinPri]) ((void (*)(id, SEL, double))objc_msgSend)(splitHost, setMinPri, 240.0);
+                    if ([splitHost respondsToSelector:setMinSec]) ((void (*)(id, SEL, double))objc_msgSend)(splitHost, setMinSec, 360.0);
+                    if ([splitHost respondsToSelector:cfgSel]) ((void (*)(id, SEL, double, BOOL, BOOL))objc_msgSend)(splitHost, cfgSel, frac, YES, NO);
+
+                    [fromNav setViewControllers:@[splitHost] animated:NO];
+                    SEL showSecSel = NSSelectorFromString(@"showSecondaryViewController:animated:");
+                    if ([splitHost respondsToSelector:showSecSel]) {
+                        ((void (*)(id, SEL, id, BOOL))objc_msgSend)(splitHost, showSecSel, targetVC, animated);
+                    }
+                    XPSyncSplitDividerForHost(splitHost);
+                    return YES;
+                }
+            }
+        }
+    }
+    return orig_FMSplitRouter_tryPush
+        ? ((BOOL (*)(id, SEL, id, id, id, id, BOOL))orig_FMSplitRouter_tryPush)(self, _cmd, targetVC, fromNav, routeURL, routeQuery, animated)
+        : NO;
 }
 
 static IMP orig_FMSplitRouter_ruleForSource = NULL;
@@ -1319,6 +1399,52 @@ static void hook_XDetailGradAppBar_layoutSubviews(UIView *self, SEL _cmd) {
     if (detailRoot) {
         XPDeduplicateXDetailBackButtons(detailRoot);
     }
+}
+
+// FMDrawerPresentationView overlays a foldableBackGroup ("chevron.left" 20pt Regular)
+// on top of pushed pages like XDetail, producing a duplicate "<<" arrow. Hide it when
+// the presented page already provides its own navigation/back bar.
+static void XPHideRedundantDrawerBackButton(UIView *drawerView) {
+    if (!XPIsPadDevice() || !drawerView) return;
+    SEL backGroupSel = NSSelectorFromString(@"foldableBackGroup");
+    if (![drawerView respondsToSelector:backGroupSel]) return;
+    UIView *backGroup = ((id (*)(id, SEL))objc_msgSend)(drawerView, backGroupSel);
+    if (!backGroup) return;
+
+    BOOL shouldHide = NO;
+    SEL navSel = NSSelectorFromString(@"navigationController");
+    if ([drawerView respondsToSelector:navSel]) {
+        UINavigationController *nav = ((id (*)(id, SEL))objc_msgSend)(drawerView, navSel);
+        UIViewController *topVC = nav.topViewController;
+        if (topVC) {
+            NSString *cls = NSStringFromClass([topVC class]);
+            if ([cls containsString:@"XDetail"] ||
+                [cls containsString:@"Detail"] ||
+                [cls containsString:@"FMSplitHostViewController"] ||
+                [cls containsString:@"FlutterViewController"] ||
+                [cls containsString:@"WebViewController"] ||
+                [cls containsString:@"Search"]) {
+                shouldHide = YES;
+            }
+        }
+    }
+    if (shouldHide) {
+        backGroup.hidden = YES;
+        backGroup.alpha = 0.0;
+        backGroup.userInteractionEnabled = NO;
+    }
+}
+
+static IMP orig_FMDrawer_updateBackBtn = NULL;
+static void hook_FMDrawer_updateBackBtn(UIView *self, SEL _cmd) {
+    ((void (*)(id, SEL))orig_FMDrawer_updateBackBtn)(self, _cmd);
+    XPHideRedundantDrawerBackButton(self);
+}
+
+static IMP orig_FMDrawer_layoutSubviews = NULL;
+static void hook_FMDrawer_layoutSubviews(UIView *self, SEL _cmd) {
+    ((void (*)(id, SEL))orig_FMDrawer_layoutSubviews)(self, _cmd);
+    XPHideRedundantDrawerBackButton(self);
 }
 
 // ---------------------------------------------------------------------------
@@ -2250,7 +2376,7 @@ UIEdgeInsets XPAdjustedAccountSPNInset(id container, UICollectionView *cv, NSInt
     CGFloat targetW = XPAccountCenteredCardWidth(containerW);
     CGFloat side = floor((containerW - targetW) * 0.5);
     if (side < 24.0) side = 24.0;
-    return UIEdgeInsetsMake(MAX(origInset.top, 12.0), side, MAX(origInset.bottom, 12.0), side);
+    return UIEdgeInsetsMake(origInset.top, side, MAX(origInset.bottom, 12.0), side);
 }
 
 CGSize XPAdjustedAccountSPNItemSize(id container, UICollectionView *cv, NSIndexPath *ip, CGSize origSize) {
@@ -2290,14 +2416,17 @@ void XPStyleAccountSPNCell(id container, UICollectionView *cv, UICollectionViewC
     if (XPIsPadDevice() && ip && ip.section == 0 && containerW > 820.0) {
         XPApplyAccountCollectionBackground(cv, YES);
         objc_setAssociatedObject(cell, kXPAccountStyledCellKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        cell.layer.cornerRadius = 16.0;
-        cell.clipsToBounds = YES;
-        cell.contentView.layer.cornerRadius = 16.0;
-        cell.contentView.clipsToBounds = YES;
         BOOL isTopInfo = [cell.reuseIdentifier containsString:@"TopUserInfo"] ||
                          [cell.reuseIdentifier containsString:@"UserAvatar"] ||
                          XPViewIsTopUserInfoCell(cell.contentView, 0);
+        cell.layer.cornerRadius = 16.0;
+        cell.contentView.layer.cornerRadius = 16.0;
+        // Do NOT clip TopUserInfo cell so the right-side "官方客服 / 设置" buttons remain 100% hittable
+        cell.clipsToBounds = !isTopInfo;
+        cell.contentView.clipsToBounds = !isTopInfo;
         if (isTopInfo) {
+            cell.userInteractionEnabled = YES;
+            cell.contentView.userInteractionEnabled = YES;
             if (@available(iOS 13.0, *)) {
                 cell.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
                     return tc.userInterfaceStyle == UIUserInterfaceStyleDark
@@ -2368,6 +2497,24 @@ static int XPClampAccountWidthSpec(id engine, int widthSpec) {
         return (int)(mode | (maxVal & 0x3FFFFFFFu));
     }
     return widthSpec;
+}
+
+// Ensure XAccountSideNavigationView never swallows taps meant for top-right "官方客服 / 设置" buttons
+static IMP orig_XAccountSideNav_pointInside = NULL;
+static BOOL hook_XAccountSideNav_pointInside(UIView *self, SEL _cmd, CGPoint pt, UIEvent *event) {
+    if (XPIsPadDevice()) {
+        for (UIView *sub in self.subviews) {
+            if (sub.hidden || sub.alpha < 0.05 || !sub.userInteractionEnabled) continue;
+            CGPoint subPt = [self convertPoint:pt toView:sub];
+            if ([sub pointInside:subPt withEvent:event]) {
+                return YES;
+            }
+        }
+        return NO;
+    }
+    return orig_XAccountSideNav_pointInside
+        ? ((BOOL (*)(id, SEL, CGPoint, id))orig_XAccountSideNav_pointInside)(self, _cmd, pt, event)
+        : NO;
 }
 
 static IMP orig_DXEngine_initWithConfig = NULL;
@@ -2509,6 +2656,7 @@ void XPInstallStageManagerLayoutHooks(void) {
     XPHookClass(fmSplitEnv, NSSelectorFromString(@"resolveFramesForView:primaryWidthFraction:minimumPrimaryWidth:minimumSecondaryWidth:primaryFrame:secondaryFrame:"), (IMP)hook_FMSplitEnv_resolveFrames, &orig_FMSplitEnv_resolveFrames);
 
     Class fmSplitRouter = objc_getClass("FMSplitRouter");
+    XPHookClass(fmSplitRouter, NSSelectorFromString(@"tryPushViewController:fromNavigationController:routeURL:routeQuery:animated:"), (IMP)hook_FMSplitRouter_tryPush, &orig_FMSplitRouter_tryPush);
     XPHookClass(fmSplitRouter, NSSelectorFromString(@"ruleForSource:targetURL:"), (IMP)hook_FMSplitRouter_ruleForSource, &orig_FMSplitRouter_ruleForSource);
 
     Class fmSplitRule = objc_getClass("FMSplitRouteRule");
@@ -2530,6 +2678,12 @@ void XPInstallStageManagerLayoutHooks(void) {
     XPHookInstance(xDetailAppBar, @selector(layoutSubviews), (IMP)hook_XDetailAppBar_layoutSubviews, &orig_XDetailAppBar_layoutSubviews);
     Class xDetailGradAppBar = objc_getClass("_TtC7XDetail25GradientAppBarContentView");
     XPHookInstance(xDetailGradAppBar, @selector(layoutSubviews), (IMP)hook_XDetailGradAppBar_layoutSubviews, &orig_XDetailGradAppBar_layoutSubviews);
+    Class fmDrawer = objc_getClass("FMDrawerPresentationView");
+    XPHookInstance(fmDrawer, NSSelectorFromString(@"updateFoldableBackButton"), (IMP)hook_FMDrawer_updateBackBtn, &orig_FMDrawer_updateBackBtn);
+    XPHookInstance(fmDrawer, @selector(layoutSubviews), (IMP)hook_FMDrawer_layoutSubviews, &orig_FMDrawer_layoutSubviews);
+
+    Class xAccountSideNav = objc_getClass("_TtC8IFMatrix26XAccountSideNavigationView");
+    XPHookInstance(xAccountSideNav, @selector(pointInside:withEvent:), (IMP)hook_XAccountSideNav_pointInside, &orig_XAccountSideNav_pointInside);
 
     // 5. Window Metric Providers
     Class tbPadCfg = objc_getClass("TBIPadConfig");

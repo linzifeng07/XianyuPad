@@ -560,11 +560,63 @@ static id hook_AwesomeCell_mamaAdID(id self, SEL _cmd, id bean) {
     return orig_AwesomeCell_mamaAdID ? ((id (*)(id, SEL, id))orig_AwesomeCell_mamaAdID)(self, _cmd, bean) : nil;
 }
 
+static const void *kXPHomeBlockedAdIPsKey = &kXPHomeBlockedAdIPsKey;
+static const void *kXPHomePendingInvalidationKey = &kXPHomePendingInvalidationKey;
+
+static UICollectionView *XPFindParentCollectionView(UIView *view) {
+    UIView *cur = view ? view.superview : nil;
+    while (cur) {
+        if ([cur isKindOfClass:[UICollectionView class]]) {
+            return (UICollectionView *)cur;
+        }
+        cur = cur.superview;
+    }
+    return nil;
+}
+
+static BOOL XPIsBlockedAdIndexPathInCV(UICollectionView *cv, NSIndexPath *ip) {
+    if (!cv || !ip) return NO;
+    NSMutableSet<NSIndexPath *> *set = objc_getAssociatedObject(cv, kXPHomeBlockedAdIPsKey);
+    return (set && [set containsObject:ip]);
+}
+
+static void XPMarkLateBlockedAdCell(UICollectionViewCell *cell, NSIndexPath *ip) {
+    UICollectionView *cv = XPFindParentCollectionView(cell);
+    if (!cv) return;
+    if (!ip) ip = [cv indexPathForCell:cell];
+    if (!ip) return;
+    NSMutableSet<NSIndexPath *> *set = objc_getAssociatedObject(cv, kXPHomeBlockedAdIPsKey);
+    if (!set) {
+        set = [NSMutableSet set];
+        objc_setAssociatedObject(cv, kXPHomeBlockedAdIPsKey, set, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    BOOL added = ![set containsObject:ip];
+    [set addObject:ip];
+    if ((added || cell.bounds.size.height > 1.0) && ![objc_getAssociatedObject(cv, kXPHomePendingInvalidationKey) boolValue]) {
+        objc_setAssociatedObject(cv, kXPHomePendingInvalidationKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        __weak UICollectionView *weakCV = cv;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UICollectionView *strongCV = weakCV;
+            if (!strongCV) return;
+            objc_setAssociatedObject(strongCV, kXPHomePendingInvalidationKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [strongCV.collectionViewLayout invalidateLayout];
+        });
+    }
+}
+
+static IMP orig_CV_reloadData_ad = NULL;
+static void hook_CV_reloadData_ad(UICollectionView *self, SEL _cmd) {
+    NSMutableSet *set = objc_getAssociatedObject(self, kXPHomeBlockedAdIPsKey);
+    if (set.count > 0) [set removeAllObjects];
+    ((void (*)(id, SEL))orig_CV_reloadData_ad)(self, _cmd);
+}
+
 static IMP orig_AwesomeCell_bindBean = NULL;
 static void hook_AwesomeCell_bindBean(UICollectionViewCell *self, SEL _cmd, id bean, NSIndexPath *indexPath) {
     if (XPIsAdBean(bean)) {
         self.hidden = YES;
         self.contentView.hidden = YES;
+        XPMarkLateBlockedAdCell(self, indexPath);
         return;
     }
     self.hidden = NO;
@@ -595,6 +647,7 @@ static void hook_HomeDXCell_bindComp(UICollectionViewCell *self, SEL _cmd, id co
     if (XPIsAdBean(comp)) {
         self.hidden = YES;
         self.contentView.hidden = YES;
+        XPMarkLateBlockedAdCell(self, indexPath);
         return;
     }
     self.hidden = NO;
@@ -607,6 +660,7 @@ static void hook_HomeDXCell_bindModel(UICollectionViewCell *self, SEL _cmd, id m
     if (XPIsAdBean(model)) {
         self.hidden = YES;
         self.contentView.hidden = YES;
+        XPMarkLateBlockedAdCell(self, indexPath);
         return;
     }
     self.hidden = NO;
@@ -652,13 +706,13 @@ static void hook_HomeNativeAdapter_addItemsAtIdx(id self, SEL _cmd, NSArray *ite
 
 static IMP orig_HomeNativeAdapter_sizeForItem = NULL;
 static CGSize hook_HomeNativeAdapter_sizeForItem(id self, SEL _cmd, UICollectionView *cv, UICollectionViewLayout *layout, NSIndexPath *ip) {
-    if (XPIsAdBean(XPAdapterItemAtIndexPath(self, ip))) return CGSizeZero;
+    if (XPIsBlockedAdIndexPathInCV(cv, ip) || XPIsAdBean(XPAdapterItemAtIndexPath(self, ip))) return CGSizeZero;
     return ((CGSize (*)(id, SEL, id, id, id))orig_HomeNativeAdapter_sizeForItem)(self, _cmd, cv, layout, ip);
 }
 
 static IMP orig_Style1Adapter_sizeForItem = NULL;
 static CGSize hook_Style1Adapter_sizeForItem(id self, SEL _cmd, UICollectionView *cv, UICollectionViewLayout *layout, NSIndexPath *ip) {
-    if (XPIsAdBean(XPAdapterItemAtIndexPath(self, ip))) return CGSizeZero;
+    if (XPIsBlockedAdIndexPathInCV(cv, ip) || XPIsAdBean(XPAdapterItemAtIndexPath(self, ip))) return CGSizeZero;
     return ((CGSize (*)(id, SEL, id, id, id))orig_Style1Adapter_sizeForItem)(self, _cmd, cv, layout, ip);
 }
 
@@ -670,7 +724,7 @@ static void hook_FY26InnerAdapter_addItemsForSection(id self, SEL _cmd, NSArray 
 
 static IMP orig_FY26InnerAdapter_sizeForItem = NULL;
 static CGSize hook_FY26InnerAdapter_sizeForItem(id self, SEL _cmd, UICollectionView *cv, UICollectionViewLayout *layout, NSIndexPath *ip) {
-    if (XPIsAdBean(XPAdapterItemAtIndexPath(self, ip))) return CGSizeZero;
+    if (XPIsBlockedAdIndexPathInCV(cv, ip) || XPIsAdBean(XPAdapterItemAtIndexPath(self, ip))) return CGSizeZero;
     return ((CGSize (*)(id, SEL, id, id, id))orig_FY26InnerAdapter_sizeForItem)(self, _cmd, cv, layout, ip);
 }
 
@@ -682,7 +736,7 @@ static void hook_FY26CrowdAdapter_addItemsForSection(id self, SEL _cmd, NSArray 
 
 static IMP orig_FY26CrowdAdapter_sizeForItem = NULL;
 static CGSize hook_FY26CrowdAdapter_sizeForItem(id self, SEL _cmd, UICollectionView *cv, UICollectionViewLayout *layout, NSIndexPath *ip) {
-    if (XPIsAdBean(XPAdapterItemAtIndexPath(self, ip))) return CGSizeZero;
+    if (XPIsBlockedAdIndexPathInCV(cv, ip) || XPIsAdBean(XPAdapterItemAtIndexPath(self, ip))) return CGSizeZero;
     return ((CGSize (*)(id, SEL, id, id, id))orig_FY26CrowdAdapter_sizeForItem)(self, _cmd, cv, layout, ip);
 }
 
@@ -737,7 +791,7 @@ static void hook_FMCollAdapter_replaceItem(id self, SEL _cmd, id item, NSIndexPa
 
 static IMP orig_FMCollAdapter_sizeForItem = NULL;
 static CGSize hook_FMCollAdapter_sizeForItem(id self, SEL _cmd, UICollectionView *cv, UICollectionViewLayout *layout, NSIndexPath *ip) {
-    if (XPIsAdBean(XPAdapterItemAtIndexPath(self, ip))) return CGSizeZero;
+    if (XPIsBlockedAdIndexPathInCV(cv, ip) || XPIsAdBean(XPAdapterItemAtIndexPath(self, ip))) return CGSizeZero;
     return ((CGSize (*)(id, SEL, id, id, id))orig_FMCollAdapter_sizeForItem)(self, _cmd, cv, layout, ip);
 }
 
@@ -881,14 +935,13 @@ static BOOL XPShouldHideAccountSection0Cell(UIView *cell) {
 
     NSArray<NSString *> *protectedTexts = @[
         @"官方客服", @"设置", @"我的收藏", @"历史浏览", @"我的关注", @"红包卡券",
-        @"我的交易", @"在闲鱼赚了", @"发闲置", @"我发布的", @"我卖出的", @"我买到的", @"我可卖的",
-        @"猜你喜欢"
+        @"我的交易", @"在闲鱼赚了", @"发闲置", @"我发布的", @"我卖出的", @"我买到的", @"我可卖的"
     ];
     if (XPStringArrayContainsAny(strings, protectedTexts)) {
         return NO;
     }
 
-    // Removed Section 0 promo/recycle/community blocks
+    // Removed Section 0 promo/recycle/community/guess-you-like blocks
     NSArray<NSString *> *blockedClasses = @[
         @"MyCommunity", @"Basic_Native_my_community", @"my_community"
     ];
@@ -900,7 +953,8 @@ static BOOL XPShouldHideAccountSection0Cell(UIView *cell) {
         @"闲鱼币", @"神奇鱼塘", @"闲鱼游戏", @"公益宝贝", @"闲鱼圈子",
         @"现金签到", @"邀好友赚现金", @"免费短剧", @"闲鱼给物社",
         @"闲鱼回收", @"免费上门质检", @"猜你想卖", @"竞价更高", @"预估赚",
-        @"超级曝光", @"托管无忧卖", @"闲鱼小法庭", @"闲鱼公约"
+        @"超级曝光", @"托管无忧卖", @"闲鱼小法庭", @"闲鱼公约",
+        @"猜你喜欢"
     ];
     if (XPStringArrayContainsAny(strings, blockedTexts)) {
         return YES;
@@ -958,6 +1012,10 @@ static void hook_MyCommunity_layoutSubviews(UIView *self, SEL _cmd) {
 
 static IMP orig_SPNNew_numItems = NULL;
 static NSInteger hook_SPNNew_numItems(id self, SEL _cmd, UICollectionView *cv, NSInteger section) {
+    // Remove "猜你喜欢" recommended feed sections (section > 0) on "我的" page
+    if (section > 0 && XPIsAccountSPNContainerView(self)) {
+        return 0;
+    }
     NSInteger count = ((NSInteger (*)(id, SEL, id, NSInteger))orig_SPNNew_numItems)(self, _cmd, cv, section);
     if (section == 0 && XPIsAccountSPNContainerView(self)) {
         NSNumber *prev = objc_getAssociatedObject(self, kXPAccountSec0LastCountKey);
@@ -974,10 +1032,13 @@ static NSInteger hook_SPNNew_numItems(id self, SEL _cmd, UICollectionView *cv, N
 
 static IMP orig_SPNNew_sizeForItem = NULL;
 static CGSize hook_SPNNew_sizeForItem(id self, SEL _cmd, UICollectionView *cv, UICollectionViewLayout *layout, NSIndexPath *ip) {
-    if (ip && ip.section == 0 && XPIsAccountSPNContainerView(self)) {
-        NSMutableIndexSet *blocked = XPBlockedAccountSec0Rows(self, NO);
-        if (blocked && ip.item >= 0 && [blocked containsIndex:(NSUInteger)ip.item]) {
-            return CGSizeZero;
+    if (ip && XPIsAccountSPNContainerView(self)) {
+        if (ip.section > 0) return CGSizeZero;
+        if (ip.section == 0) {
+            NSMutableIndexSet *blocked = XPBlockedAccountSec0Rows(self, NO);
+            if (blocked && ip.item >= 0 && [blocked containsIndex:(NSUInteger)ip.item]) {
+                return CGSizeZero;
+            }
         }
     }
     CGSize size = ((CGSize (*)(id, SEL, id, id, id))orig_SPNNew_sizeForItem)(self, _cmd, cv, layout, ip);
@@ -989,11 +1050,34 @@ static CGSize hook_SPNNew_sizeForItem(id self, SEL _cmd, UICollectionView *cv, U
 
 static IMP orig_SPNNew_insetForSection = NULL;
 static UIEdgeInsets hook_SPNNew_insetForSection(id self, SEL _cmd, UICollectionView *cv, UICollectionViewLayout *layout, NSInteger section) {
+    if (section > 0 && XPIsAccountSPNContainerView(self)) {
+        return UIEdgeInsetsZero;
+    }
     UIEdgeInsets inset = ((UIEdgeInsets (*)(id, SEL, id, id, NSInteger))orig_SPNNew_insetForSection)(self, _cmd, cv, layout, section);
     if (XPIsAccountSPNContainerView(self)) {
         return XPAdjustedAccountSPNInset(self, cv, section, inset);
     }
     return inset;
+}
+
+static IMP orig_SPNNew_headerSize = NULL;
+static CGSize hook_SPNNew_headerSize(id self, SEL _cmd, UICollectionView *cv, UICollectionViewLayout *layout, NSInteger section) {
+    if (section > 0 && XPIsAccountSPNContainerView(self)) {
+        return CGSizeZero;
+    }
+    return orig_SPNNew_headerSize
+        ? ((CGSize (*)(id, SEL, id, id, NSInteger))orig_SPNNew_headerSize)(self, _cmd, cv, layout, section)
+        : CGSizeZero;
+}
+
+static IMP orig_SPNNew_footerSize = NULL;
+static CGSize hook_SPNNew_footerSize(id self, SEL _cmd, UICollectionView *cv, UICollectionViewLayout *layout, NSInteger section) {
+    if (section > 0 && XPIsAccountSPNContainerView(self)) {
+        return CGSizeZero;
+    }
+    return orig_SPNNew_footerSize
+        ? ((CGSize (*)(id, SEL, id, id, NSInteger))orig_SPNNew_footerSize)(self, _cmd, cv, layout, section)
+        : CGSizeZero;
 }
 
 static IMP orig_SPNNew_minInterSpacing = NULL;
@@ -1310,9 +1394,12 @@ void XPInstallAdBlockerHooks(void) {
     XPHookInstance(myCommView, @selector(layoutSubviews), (IMP)hook_MyCommunity_layoutSubviews, &orig_MyCommunity_layoutSubviews);
 
     Class spnNew = objc_getClass("_TtC8IFMatrix15SPNNewContainer");
+    XPHookInstance([UICollectionView class], @selector(reloadData), (IMP)hook_CV_reloadData_ad, &orig_CV_reloadData_ad);
     XPHookInstance(spnNew, @selector(collectionView:numberOfItemsInSection:), (IMP)hook_SPNNew_numItems, &orig_SPNNew_numItems);
     XPHookInstance(spnNew, @selector(collectionView:layout:sizeForItemAtIndexPath:), (IMP)hook_SPNNew_sizeForItem, &orig_SPNNew_sizeForItem);
     XPHookInstance(spnNew, @selector(collectionView:layout:insetForSectionAtIndex:), (IMP)hook_SPNNew_insetForSection, &orig_SPNNew_insetForSection);
+    XPHookInstance(spnNew, @selector(collectionView:layout:referenceSizeForHeaderInSection:), (IMP)hook_SPNNew_headerSize, &orig_SPNNew_headerSize);
+    XPHookInstance(spnNew, @selector(collectionView:layout:referenceSizeForFooterInSection:), (IMP)hook_SPNNew_footerSize, &orig_SPNNew_footerSize);
     XPHookInstance(spnNew, @selector(collectionView:layout:minimumInteritemSpacingForSectionAtIndex:), (IMP)hook_SPNNew_minInterSpacing, &orig_SPNNew_minInterSpacing);
     XPHookInstance(spnNew, @selector(collectionView:cellForItemAtIndexPath:), (IMP)hook_SPNNew_cellForItem, &orig_SPNNew_cellForItem);
     XPHookInstance(spnNew, @selector(collectionView:willDisplayCell:forItemAtIndexPath:), (IMP)hook_SPNNew_willDisplayCell, &orig_SPNNew_willDisplayCell);
