@@ -891,25 +891,6 @@ static BOOL hook_FMSplitEnv_resolveFrames(id self, SEL _cmd, UIView *view, doubl
     return YES;
 }
 
-static BOOL XPIsMessageListSourceVC(UIViewController *vc) {
-    if (!vc) return NO;
-    // When on the Messages tab, rootNav.topViewController is FMTabBarViewController (a UITabBarController).
-    if ([vc isKindOfClass:[UITabBarController class]]) {
-        return YES;
-    }
-    NSString *cls = NSStringFromClass([vc class]);
-    if ([cls containsString:@"TabBar"] ||
-        [cls containsString:@"FMRootViewController"] ||
-        [cls containsString:@"ConversationList"] ||
-        [cls containsString:@"ListMessage"] ||
-        [cls containsString:@"MessageCenter"] ||
-        [cls containsString:@"MessageTab"] ||
-        [vc isKindOfClass:objc_getClass("FlutterViewController")]) {
-        return YES;
-    }
-    return NO;
-}
-
 static BOOL XPIsMessageDetailTargetURL(NSURL *url) {
     if (!url) return NO;
     NSString *scheme = url.scheme.lowercaseString;
@@ -947,62 +928,35 @@ static BOOL XPIsMessageDetailTargetURL(NSURL *url) {
 
 static void XPSyncSplitDividerForHost(UIViewController *self);
 
+static BOOL XPViewControllerContainsFlutter(UIViewController *vc, int depth) {
+    if (!vc || depth > 5) return NO;
+    Class flutterCls = objc_getClass("FlutterViewController");
+    if (flutterCls && [vc isKindOfClass:flutterCls]) return YES;
+    NSString *cls = NSStringFromClass([vc class]);
+    if ([cls containsString:@"Flutter"] || [cls containsString:@"FBFlutter"]) return YES;
+    if ([vc isKindOfClass:[UITabBarController class]]) {
+        UIViewController *sel = ((UITabBarController *)vc).selectedViewController;
+        return XPViewControllerContainsFlutter(sel, depth + 1);
+    }
+    if ([vc isKindOfClass:[UINavigationController class]]) {
+        UIViewController *top = ((UINavigationController *)vc).topViewController;
+        return XPViewControllerContainsFlutter(top, depth + 1);
+    }
+    for (UIViewController *child in vc.childViewControllers) {
+        if (XPViewControllerContainsFlutter(child, depth + 1)) return YES;
+    }
+    return NO;
+}
+
 static IMP orig_FMSplitRouter_tryPush = NULL;
 static BOOL hook_FMSplitRouter_tryPush(id self, SEL _cmd, UIViewController *targetVC, UINavigationController *fromNav, NSURL *routeURL, NSDictionary *routeQuery, BOOL animated) {
-    // Stock FMSplitRouter.tryPushViewController: aborts whenever fromNav.viewControllers.count < 2
-    // (0x102dfa410), which prevented the Messages tab (count == 1, topVC == FMTabBarViewController)
-    // from ever entering FMSplitHostViewController. Handle root-level Messages -> Chat splits directly.
-    if (XPIsPadDevice() && targetVC && fromNav && fromNav.isViewLoaded &&
-        fromNav.view.bounds.size.width >= 860.0 && XPIsMessageDetailTargetURL(routeURL)) {
-        // 1) Check if fromNav is already owned by or displaying an FMSplitHostViewController
-        UIViewController *existingHost = nil;
-        Class hostCls = objc_getClass("FMSplitHostViewController");
-        if (hostCls) {
-            SEL hostForSel = NSSelectorFromString(@"hostForViewController:");
-            if ([hostCls respondsToSelector:hostForSel]) {
-                existingHost = ((id (*)(id, SEL, id))objc_msgSend)(hostCls, hostForSel, fromNav);
-            }
-            if (!existingHost && [fromNav.topViewController isKindOfClass:hostCls]) {
-                existingHost = fromNav.topViewController;
-            }
-        }
-        if (existingHost) {
-            SEL showSecSel = NSSelectorFromString(@"showSecondaryViewController:animated:");
-            if ([existingHost respondsToSelector:showSecSel]) {
-                ((void (*)(id, SEL, id, BOOL))objc_msgSend)(existingHost, showSecSel, targetVC, animated);
-                XPSyncSplitDividerForHost(existingHost);
-                return YES;
-            }
-        }
-        // 2) Root tab bar (count == 1) on Messages tab -> wrap in FMSplitHostViewController
-        if (fromNav.viewControllers.count == 1 && XPIsMessageListSourceVC(fromNav.topViewController) && hostCls) {
-            UIViewController *primaryRoot = fromNav.topViewController;
-            SEL initPriSel = NSSelectorFromString(@"initWithPrimaryViewController:");
-            if ([hostCls instancesRespondToSelector:initPriSel]) {
-                UIViewController *splitHost = ((id (*)(id, SEL, id))objc_msgSend)([hostCls alloc], initPriSel, primaryRoot);
-                if (splitHost) {
-                    CGFloat w = fromNav.view.bounds.size.width;
-                    double frac = (double)XPPrimaryPaneWidthForTotalWidth(w) / (double)w;
-                    SEL setDrawerSel = NSSelectorFromString(@"setFm_drawerPresentation:");
-                    if ([splitHost respondsToSelector:setDrawerSel]) {
-                        ((void (*)(id, SEL, BOOL))objc_msgSend)(splitHost, setDrawerSel, NO);
-                    }
-                    SEL setMinPri = NSSelectorFromString(@"setMinimumPrimaryWidth:");
-                    SEL setMinSec = NSSelectorFromString(@"setMinimumSecondaryWidth:");
-                    SEL cfgSel = NSSelectorFromString(@"configurePrimaryWidthFraction:showsTargetWhenSinglePage:reservesTargetHeaderTopInset:");
-                    if ([splitHost respondsToSelector:setMinPri]) ((void (*)(id, SEL, double))objc_msgSend)(splitHost, setMinPri, 240.0);
-                    if ([splitHost respondsToSelector:setMinSec]) ((void (*)(id, SEL, double))objc_msgSend)(splitHost, setMinSec, 360.0);
-                    if ([splitHost respondsToSelector:cfgSel]) ((void (*)(id, SEL, double, BOOL, BOOL))objc_msgSend)(splitHost, cfgSel, frac, YES, NO);
-
-                    [fromNav setViewControllers:@[splitHost] animated:NO];
-                    SEL showSecSel = NSSelectorFromString(@"showSecondaryViewController:animated:");
-                    if ([splitHost respondsToSelector:showSecSel]) {
-                        ((void (*)(id, SEL, id, BOOL))objc_msgSend)(splitHost, showSecSel, targetVC, animated);
-                    }
-                    XPSyncSplitDividerForHost(splitHost);
-                    return YES;
-                }
-            }
+    // FlutterBoost uses a single shared FlutterEngine: two FlutterViewControllers cannot be
+    // live side-by-side simultaneously (the second steals the engine, leaving the first as a
+    // horizontally squished snapshot or blank with touch cross-talk). Never split Flutter+Flutter.
+    if (XPIsPadDevice() && targetVC && fromNav) {
+        UIViewController *top = fromNav.topViewController;
+        if (XPViewControllerContainsFlutter(top, 0) && XPViewControllerContainsFlutter(targetVC, 0)) {
+            return NO;
         }
     }
     return orig_FMSplitRouter_tryPush
@@ -1016,31 +970,9 @@ static id hook_FMSplitRouter_ruleForSource(id self, SEL _cmd, UIViewController *
         ? ((id (*)(id, SEL, id, id))orig_FMSplitRouter_ruleForSource)(self, _cmd, source, targetURL)
         : nil;
     if (!XPIsPadDevice()) return rule;
-    if (!rule && XPIsMessageListSourceVC(source) && XPIsMessageDetailTargetURL(targetURL)) {
-        Class ruleCls = objc_getClass("FMSplitRouteRule");
-        SEL initSel = NSSelectorFromString(@"initWithSourceViewControllerClass:targetURLScheme:targetURLHosts:");
-        if (ruleCls && [ruleCls instancesRespondToSelector:initSel]) {
-            NSArray *hosts = targetURL.host.length > 0 ? @[targetURL.host] : @[@"chat_message", @"message_chat", @"custom_chat"];
-            rule = ((id (*)(id, SEL, Class, id, id))objc_msgSend)([ruleCls alloc], initSel, [source class], @"fleamarket", hosts);
-            if (rule) {
-                CGFloat w = XPActiveWindowSize().width;
-                double frac = (w >= 860.0) ? ((double)XPPrimaryPaneWidthForTotalWidth(w) / (double)w) : 0.28;
-                SEL s1 = NSSelectorFromString(@"setPreferredPrimaryWidthFraction:");
-                SEL s2 = NSSelectorFromString(@"setMinimumPrimaryWidth:");
-                SEL s3 = NSSelectorFromString(@"setMinimumSecondaryWidth:");
-                SEL s4 = NSSelectorFromString(@"setShowsTargetWhenSinglePage:");
-                SEL s5 = NSSelectorFromString(@"setRestoresNavigationWhenSinglePage:");
-                SEL s6 = NSSelectorFromString(@"setUsesFullWidthTargetInPortrait:");
-                SEL s7 = NSSelectorFromString(@"setHidesTargetBackButtonWhenSplit:");
-                if ([rule respondsToSelector:s1]) ((void (*)(id, SEL, double))objc_msgSend)(rule, s1, frac);
-                if ([rule respondsToSelector:s2]) ((void (*)(id, SEL, double))objc_msgSend)(rule, s2, 240.0);
-                if ([rule respondsToSelector:s3]) ((void (*)(id, SEL, double))objc_msgSend)(rule, s3, 360.0);
-                if ([rule respondsToSelector:s4]) ((void (*)(id, SEL, BOOL))objc_msgSend)(rule, s4, YES);
-                if ([rule respondsToSelector:s5]) ((void (*)(id, SEL, BOOL))objc_msgSend)(rule, s5, YES);
-                if ([rule respondsToSelector:s6]) ((void (*)(id, SEL, BOOL))objc_msgSend)(rule, s6, YES);
-                if ([rule respondsToSelector:s7]) ((void (*)(id, SEL, BOOL))objc_msgSend)(rule, s7, YES);
-            }
-        }
+    // Do not force-split when source is Flutter (e.g. Messages tab) to avoid single-FlutterEngine conflict.
+    if (rule && XPViewControllerContainsFlutter(source, 0) && XPIsMessageDetailTargetURL(targetURL)) {
+        return nil;
     }
     return rule;
 }
