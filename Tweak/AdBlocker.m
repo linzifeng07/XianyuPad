@@ -67,8 +67,11 @@ static BOOL XPIsAdDictionaryWithDepth(NSDictionary *dict, int depth) {
     return NO;
 }
 
+static const void *kXPBlockedAdObjKey = &kXPBlockedAdObjKey;
+
 static BOOL XPIsAdBeanWithDepth(id bean, int depth) {
     if (!bean || depth > 2) return NO;
+    if ([objc_getAssociatedObject(bean, kXPBlockedAdObjKey) boolValue]) return YES;
     if ([bean respondsToSelector:@selector(isFeedAd)]) {
         if (((BOOL (*)(id, SEL))objc_msgSend)(bean, @selector(isFeedAd))) return YES;
     }
@@ -562,6 +565,9 @@ static id hook_AwesomeCell_mamaAdID(id self, SEL _cmd, id bean) {
 
 static const void *kXPHomeBlockedAdIPsKey = &kXPHomeBlockedAdIPsKey;
 static const void *kXPHomePendingInvalidationKey = &kXPHomePendingInvalidationKey;
+static const void *kXPHomeLastItemCountKey = &kXPHomeLastItemCountKey;
+
+static id XPAdapterItemAtIndexPath(id adapter, NSIndexPath *indexPath);
 
 static UICollectionView *XPFindParentCollectionView(UIView *view) {
     UIView *cur = view ? view.superview : nil;
@@ -580,19 +586,26 @@ static BOOL XPIsBlockedAdIndexPathInCV(UICollectionView *cv, NSIndexPath *ip) {
     return (set && [set containsObject:ip]);
 }
 
-static void XPMarkLateBlockedAdCell(UICollectionViewCell *cell, NSIndexPath *ip) {
+static void XPMarkLateBlockedAdCell(UICollectionViewCell *cell, NSIndexPath *ip, id itemObj) {
+    if (itemObj) {
+        objc_setAssociatedObject(itemObj, kXPBlockedAdObjKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     UICollectionView *cv = XPFindParentCollectionView(cell);
     if (!cv) return;
     if (!ip) ip = [cv indexPathForCell:cell];
     if (!ip) return;
+    id wrapper = XPAdapterItemAtIndexPath(cv.dataSource, ip) ?: XPAdapterItemAtIndexPath(cv.delegate, ip);
+    if (wrapper) {
+        objc_setAssociatedObject(wrapper, kXPBlockedAdObjKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     NSMutableSet<NSIndexPath *> *set = objc_getAssociatedObject(cv, kXPHomeBlockedAdIPsKey);
     if (!set) {
         set = [NSMutableSet set];
         objc_setAssociatedObject(cv, kXPHomeBlockedAdIPsKey, set, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    BOOL added = ![set containsObject:ip];
     [set addObject:ip];
-    if ((added || cell.bounds.size.height > 1.0) && ![objc_getAssociatedObject(cv, kXPHomePendingInvalidationKey) boolValue]) {
+    // Only invalidate layout if the ad cell actually occupies non-zero height.
+    if (cell.bounds.size.height > 1.0 && ![objc_getAssociatedObject(cv, kXPHomePendingInvalidationKey) boolValue]) {
         objc_setAssociatedObject(cv, kXPHomePendingInvalidationKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         __weak UICollectionView *weakCV = cv;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -606,8 +619,23 @@ static void XPMarkLateBlockedAdCell(UICollectionViewCell *cell, NSIndexPath *ip)
 
 static IMP orig_CV_reloadData_ad = NULL;
 static void hook_CV_reloadData_ad(UICollectionView *self, SEL _cmd) {
-    NSMutableSet *set = objc_getAssociatedObject(self, kXPHomeBlockedAdIPsKey);
-    if (set.count > 0) [set removeAllObjects];
+    // Only clear index-path cache on pull-to-refresh / reset (when item count drops),
+    // NOT during load-more (when item count grows), so collapsed ads never pop back and scramble items.
+    NSInteger prevCount = [objc_getAssociatedObject(self, kXPHomeLastItemCountKey) integerValue];
+    NSInteger curCount = 0;
+    if (self.dataSource && [self.dataSource respondsToSelector:@selector(collectionView:numberOfItemsInSection:)]) {
+        NSInteger secs = [self.dataSource respondsToSelector:@selector(numberOfSectionsInCollectionView:)]
+            ? [self.dataSource numberOfSectionsInCollectionView:self]
+            : 1;
+        for (NSInteger s = 0; s < secs && s < 4; s++) {
+            curCount += [self.dataSource collectionView:self numberOfItemsInSection:s];
+        }
+    }
+    if (curCount < prevCount) {
+        NSMutableSet *set = objc_getAssociatedObject(self, kXPHomeBlockedAdIPsKey);
+        if (set.count > 0) [set removeAllObjects];
+    }
+    objc_setAssociatedObject(self, kXPHomeLastItemCountKey, @(curCount), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     ((void (*)(id, SEL))orig_CV_reloadData_ad)(self, _cmd);
 }
 
@@ -616,7 +644,7 @@ static void hook_AwesomeCell_bindBean(UICollectionViewCell *self, SEL _cmd, id b
     if (XPIsAdBean(bean)) {
         self.hidden = YES;
         self.contentView.hidden = YES;
-        XPMarkLateBlockedAdCell(self, indexPath);
+        XPMarkLateBlockedAdCell(self, indexPath, bean);
         return;
     }
     self.hidden = NO;
@@ -647,7 +675,7 @@ static void hook_HomeDXCell_bindComp(UICollectionViewCell *self, SEL _cmd, id co
     if (XPIsAdBean(comp)) {
         self.hidden = YES;
         self.contentView.hidden = YES;
-        XPMarkLateBlockedAdCell(self, indexPath);
+        XPMarkLateBlockedAdCell(self, indexPath, comp);
         return;
     }
     self.hidden = NO;
@@ -660,7 +688,7 @@ static void hook_HomeDXCell_bindModel(UICollectionViewCell *self, SEL _cmd, id m
     if (XPIsAdBean(model)) {
         self.hidden = YES;
         self.contentView.hidden = YES;
-        XPMarkLateBlockedAdCell(self, indexPath);
+        XPMarkLateBlockedAdCell(self, indexPath, model);
         return;
     }
     self.hidden = NO;

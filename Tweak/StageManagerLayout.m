@@ -4,6 +4,21 @@
 static os_unfair_lock gXPBoundsLock = OS_UNFAIR_LOCK_INIT;
 static CGRect gXPCachedWindowBounds = {{0, 0}, {0, 0}};
 static BOOL gXPHasCachedBounds = NO;
+static CGFloat gXPLastHomeCVWidth = 0.0;
+
+static void XPUpdateLastHomeCVWidth(CGFloat w) {
+    if (!isfinite(w) || w < 100.0) return;
+    os_unfair_lock_lock(&gXPBoundsLock);
+    gXPLastHomeCVWidth = w;
+    os_unfair_lock_unlock(&gXPBoundsLock);
+}
+
+static CGFloat XPGetLastHomeCVWidth(void) {
+    os_unfair_lock_lock(&gXPBoundsLock);
+    CGFloat w = gXPLastHomeCVWidth;
+    os_unfair_lock_unlock(&gXPBoundsLock);
+    return w;
+}
 
 void XPUpdateCachedWindowBounds(CGRect bounds) {
     if (bounds.size.width < 100.0 || bounds.size.height < 100.0) return;
@@ -1087,6 +1102,7 @@ static void XPAttachFlutterContainer(UIViewController *vc) {
 @property (nonatomic, strong) XPSplitSnapshotCoverView *rightCover;
 @property (nonatomic, assign) NSInteger activeSide; // 0 = left, 1 = right
 @property (nonatomic, assign) BOOL switching;
+@property (nonatomic, assign) NSUInteger switchGen;
 @end
 
 @implementation XPSplitFlutterFocusCoordinator
@@ -1174,19 +1190,38 @@ static void XPAttachFlutterContainer(UIViewController *vc) {
     [oldPaneView bringSubviewToFront:oldCover];
 
     // 2. Hand FlutterEngine cleanly from old container to newly touched container
+    UIView *newPaneView = (targetSide == 0) ? pri.view : sec.view;
     XPDetachFlutterContainer(oldFlutter);
     XPAttachFlutterContainer(newFlutter);
+    if (newPaneView) {
+        [newPaneView setNeedsLayout];
+        [newPaneView layoutIfNeeded];
+    }
+    SEL metricsSel = NSSelectorFromString(@"updateViewportMetrics");
+    if ([newFlutter respondsToSelector:metricsSel]) {
+        ((void (*)(id, SEL))objc_msgSend)(newFlutter, metricsSel);
+    }
+    SEL surfSel = NSSelectorFromString(@"surfaceUpdated:");
+    if ([newFlutter respondsToSelector:surfSel]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(newFlutter, surfSel, YES);
+    }
     self.activeSide = targetSide;
+    self.switchGen++;
+    NSUInteger myGen = self.switchGen;
 
-    // 3. Reveal newly active pane after 1 frame so Flutter paints without blank flash
+    // 3. Give Flutter ~180ms to rasterize a fresh frame before fading out the snapshot cover
     __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         __strong typeof(self) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        [UIView animateWithDuration:0.08 animations:^{
+        if (!strongSelf || strongSelf.switchGen != myGen) return;
+        [UIView animateWithDuration:0.10 animations:^{
             newCover.alpha = 0.0;
         } completion:^(BOOL finished) {
             (void)finished;
+            if (strongSelf.switchGen != myGen) {
+                newCover.alpha = 1.0;
+                return;
+            }
             newCover.hidden = YES;
             newCover.alpha = 1.0;
             strongSelf.switching = NO;
@@ -1303,9 +1338,12 @@ static BOOL XPIsMessagesSplitHost(UIViewController *host) {
 
 static IMP orig_FMSplitRouter_tryPush = NULL;
 static BOOL hook_FMSplitRouter_tryPush(id self, SEL _cmd, UIViewController *targetVC, UINavigationController *fromNav, NSURL *routeURL, NSDictionary *routeQuery, BOOL animated) {
-    // Enable Scheme A dual-pane for Messages Tab (Flutter) -> Chat Detail (Flutter) on wide iPad
+    // Enable Scheme A dual-pane for Messages Tab (Flutter) -> Chat Detail (Flutter) on wide iPad.
+    // Note: check XPActiveWindowSize().width (NOT fromNav.view.bounds.size.width), because when a chat
+    // is already open, fromNav is priNav whose width is ~300pt (< 860pt)!
+    CGFloat winW = XPActiveWindowSize().width;
     if (XPIsPadDevice() && targetVC && fromNav && fromNav.isViewLoaded &&
-        fromNav.view.bounds.size.width >= 860.0 && XPIsMessageDetailTargetURL(routeURL)) {
+        winW >= 860.0 && XPIsMessageDetailTargetURL(routeURL)) {
         Class hostCls = objc_getClass("FMSplitHostViewController");
         UIViewController *existingHost = nil;
         if (hostCls) {
@@ -1316,20 +1354,48 @@ static BOOL hook_FMSplitRouter_tryPush(id self, SEL _cmd, UIViewController *targ
             if (!existingHost && [fromNav.topViewController isKindOfClass:hostCls]) {
                 existingHost = fromNav.topViewController;
             }
+            if (!existingHost) {
+                UIViewController *p = fromNav.parentViewController;
+                while (p) {
+                    if ([p isKindOfClass:hostCls]) {
+                        existingHost = p;
+                        break;
+                    }
+                    p = p.parentViewController;
+                }
+            }
         }
         if (existingHost) {
             XPSplitFlutterFocusCoordinator *coord = XPGetSplitFocusCoordinator(existingHost, YES);
+            UINavigationController *priNav = [coord primaryNav];
+            UINavigationController *secNav = [coord secondaryNav];
             if (coord.activeSide == 0) {
                 [coord captureLeftSnapshotNow];
-                UIViewController *leftFlutter = XPFindActiveFlutterVC([coord primaryNav], 0);
+                UIViewController *leftFlutter = XPFindActiveFlutterVC(priNav, 0);
                 if (leftFlutter) XPDetachFlutterContainer(leftFlutter);
+            } else {
+                UIViewController *oldRightFlutter = XPFindActiveFlutterVC(secNav, 0);
+                if (oldRightFlutter) XPDetachFlutterContainer(oldRightFlutter);
             }
             SEL showSecSel = NSSelectorFromString(@"showSecondaryViewController:animated:");
             if ([existingHost respondsToSelector:showSecSel]) {
-                ((void (*)(id, SEL, id, BOOL))objc_msgSend)(existingHost, showSecSel, targetVC, animated);
+                ((void (*)(id, SEL, id, BOOL))objc_msgSend)(existingHost, showSecSel, targetVC, NO);
+            }
+            secNav = [coord secondaryNav];
+            if (secNav && secNav.topViewController != targetVC) {
+                [secNav setViewControllers:@[targetVC] animated:NO];
+            }
+            UIViewController *newRightFlutter = XPFindActiveFlutterVC(secNav, 0);
+            if (newRightFlutter) {
+                XPAttachFlutterContainer(newRightFlutter);
             }
             coord.activeSide = 1;
+            coord.switching = NO;
+            coord.switchGen++;
             [coord syncCoversForDualPane:YES];
+            if ([existingHost respondsToSelector:@selector(performPaneLayout)]) {
+                ((void (*)(id, SEL))objc_msgSend)(existingHost, @selector(performPaneLayout));
+            }
             XPSyncSplitDividerForHost(existingHost);
             return YES;
         }
@@ -1338,8 +1404,11 @@ static BOOL hook_FMSplitRouter_tryPush(id self, SEL _cmd, UIViewController *targ
             SEL initPriSel = NSSelectorFromString(@"initWithPrimaryViewController:");
             if ([hostCls instancesRespondToSelector:initPriSel]) {
                 CGFloat w = fromNav.view.bounds.size.width;
-                CGFloat h = fromNav.view.bounds.size.height;
+                if (w < 860.0) w = winW;
                 CGFloat pw = XPFixedMessagesPrimaryWidthForTotalWidth(w);
+
+                // Capture crisp 1:1 snapshot BEFORE reparenting/resizing primaryRoot so Metal surface is 100% painted
+                UIImage *preResizeLeftSnap = primaryRoot.isViewLoaded ? XPCaptureCrispPaneSnapshot(primaryRoot.view) : nil;
 
                 UIViewController *splitHost = ((id (*)(id, SEL, id))objc_msgSend)([hostCls alloc], initPriSel, primaryRoot);
                 if (splitHost) {
@@ -1357,26 +1426,26 @@ static BOOL hook_FMSplitRouter_tryPush(id self, SEL _cmd, UIViewController *targ
 
                     [fromNav setViewControllers:@[splitHost] animated:NO];
 
-                    // Layout left pane at exact target width pw and capture crisp 1:1 snapshot before handing engine to right chat
                     XPSplitFlutterFocusCoordinator *coord = XPGetSplitFocusCoordinator(splitHost, YES);
+                    if (preResizeLeftSnap) {
+                        coord.leftCover.snapshotView.image = preResizeLeftSnap;
+                    }
                     UINavigationController *priNav = [coord primaryNav];
                     if (priNav && priNav.isViewLoaded) {
-                        priNav.view.frame = CGRectMake(0.0, 0.0, pw, h);
-                        [priNav.view layoutIfNeeded];
                         UIViewController *leftFlutter = XPFindActiveFlutterVC(priNav, 0);
-                        if (leftFlutter) {
-                            SEL metricsSel = NSSelectorFromString(@"updateViewportMetrics");
-                            if ([leftFlutter respondsToSelector:metricsSel]) {
-                                ((void (*)(id, SEL))objc_msgSend)(leftFlutter, metricsSel);
-                            }
+                        if (!preResizeLeftSnap) {
+                            [coord captureLeftSnapshotNow];
                         }
-                        [coord captureLeftSnapshotNow];
                         if (leftFlutter) XPDetachFlutterContainer(leftFlutter);
                     }
 
                     SEL showSecSel = NSSelectorFromString(@"showSecondaryViewController:animated:");
                     if ([splitHost respondsToSelector:showSecSel]) {
                         ((void (*)(id, SEL, id, BOOL))objc_msgSend)(splitHost, showSecSel, targetVC, animated);
+                    }
+                    UIViewController *newRightFlutter = XPFindActiveFlutterVC([coord secondaryNav], 0);
+                    if (newRightFlutter) {
+                        XPAttachFlutterContainer(newRightFlutter);
                     }
                     coord.activeSide = 1;
                     [coord syncCoversForDualPane:YES];
@@ -2253,12 +2322,17 @@ static void XPRelayoutHomeCollectionView(UICollectionView *cv) {
 @end
 
 static CGFloat XPEffectiveHomeFeedWidth(void) {
-    CGFloat w = XPActiveWindowSize().width;
+    CGFloat winW = XPActiveWindowSize().width;
+    CGFloat w = winW;
     if (XPIsPadDevice() && NSThread.isMainThread && XPIsWideSplitWidth(w)) {
         UIWindow *win = XPActiveKeyWindow();
         if (win && XPHasActiveSplitSecondaryInVC(win.rootViewController)) {
             w = XPPrimaryPaneWidthForTotalWidth(w);
         }
+    }
+    CGFloat cvW = XPGetLastHomeCVWidth();
+    if (cvW >= 100.0 && cvW <= winW + 2.0) {
+        return cvW;
     }
     return w;
 }
@@ -2377,11 +2451,24 @@ static NSInteger hook_FY26Inner_colCountForWidth(id self, SEL _cmd, double width
     return (NSInteger)XPPinchedColumnCountForWidth(width);
 }
 
+static IMP orig_FY26Inner_dxCardWidth = NULL;
+static double hook_FY26Inner_dxCardWidth(id self, SEL _cmd, id tplData) {
+    if (!XPIsPadDevice() && XPActiveHomeColumnDelta() == 0 && orig_FY26Inner_dxCardWidth) {
+        return ((double (*)(id, SEL, id))orig_FY26Inner_dxCardWidth)(self, _cmd, tplData);
+    }
+    Class homeLayoutCfg = objc_getClass("_TtC8IFMatrix23HomeTabPageLayoutConfig");
+    id engine = [self respondsToSelector:NSSelectorFromString(@"dxEngine")]
+        ? ((id (*)(id, SEL))objc_msgSend)(self, NSSelectorFromString(@"dxEngine"))
+        : nil;
+    return XPComputeDXCardWidthAP(homeLayoutCfg, engine);
+}
+
 static IMP orig_FMHomeLayout_prepare = NULL;
 static void hook_FMHomeLayout_prepare(UICollectionViewLayout *self, SEL _cmd) {
     if (XPIsPadDevice() || XPActiveHomeColumnDelta() != 0) {
         CGFloat w = self.collectionView ? self.collectionView.bounds.size.width : 0.0;
         if (w > 100.0) {
+            XPUpdateLastHomeCVWidth(w);
             NSInteger curCols = 2;
             if ([self respondsToSelector:@selector(columnCount)]) {
                 curCols = ((NSInteger (*)(id, SEL))objc_msgSend)(self, @selector(columnCount));
@@ -2548,6 +2635,9 @@ static void hook_UICollectionView_layoutSubviews(UICollectionView *self, SEL _cm
         if (XPIsPadDevice() || XPActiveHomeColumnDelta() != 0) {
             CGFloat w = self.bounds.size.width;
             if (w > 100.0) {
+                if (isHomeFeedCV) {
+                    XPUpdateLastHomeCVWidth(w);
+                }
                 NSInteger curDelta = XPActiveHomeColumnDelta();
                 NSNumber *prev = objc_getAssociatedObject(self, kXPLastCollectionWidthKey);
                 NSNumber *prevDelta = objc_getAssociatedObject(self, kXPLastPinchDeltaKey);
@@ -3100,6 +3190,7 @@ void XPInstallStageManagerLayoutHooks(void) {
 
     Class fy26Inner = objc_getClass("_TtC8IFMatrix28FY26HomeInnerPageViewAdapter");
     XPHookInstance(fy26Inner, NSSelectorFromString(@"columnCountForContainerWidth:"), (IMP)hook_FY26Inner_colCountForWidth, &orig_FY26Inner_colCountForWidth);
+    XPHookInstance(fy26Inner, NSSelectorFromString(@"dxCardWidthForTemplateData:"), (IMP)hook_FY26Inner_dxCardWidth, &orig_FY26Inner_dxCardWidth);
 
     Class fmHomeLayout = objc_getClass("FMHomeTabPageLayout");
     XPHookInstance(fmHomeLayout, @selector(prepareLayout), (IMP)hook_FMHomeLayout_prepare, &orig_FMHomeLayout_prepare);
