@@ -586,6 +586,9 @@ static CGFloat XPPrimaryPaneWidthForTotalWidth(CGFloat totalWidth) {
     return pw;
 }
 
+static void XPNotifyFlutterFocusBeforeClose(UIViewController *host);
+static void XPUpdateFlutterFocusAfterResize(UIViewController *host);
+
 @interface XPSplitDividerView : UIView <UIGestureRecognizerDelegate>
 @property (nonatomic, weak) UIViewController *hostVC;
 @property (nonatomic, strong) UIView *hairlineView;
@@ -803,6 +806,11 @@ static CGFloat XPPrimaryPaneWidthForTotalWidth(CGFloat totalWidth) {
             }
         }
         [self applySplitPrimaryWidth:rawPW animated:NO];
+        // Keep preferredPrimaryWidthFraction in sync during live drag so layout never jumps back
+        CGFloat clampedPW = rawPW;
+        if (clampedPW < minPW) clampedPW = minPW;
+        if (clampedPW > maxSplitPW) clampedPW = maxSplitPW;
+        gXPCustomSplitFraction = (double)clampedPW / (double)totalW;
     } else if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
         self.isDragging = NO;
         BOOL shouldDismiss = (pan.state == UIGestureRecognizerStateEnded && self.lastDraggedPrimaryWidth >= dismissThreshold);
@@ -820,6 +828,7 @@ static CGFloat XPPrimaryPaneWidthForTotalWidth(CGFloat totalWidth) {
             // Dragged all the way to the far right -> close secondary pane & return to standalone primary view
             UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
             [haptic impactOccurred];
+            XPNotifyFlutterFocusBeforeClose(host);
             SEL closeSel = NSSelectorFromString(@"closeSecondaryAnimated:");
             if ([host respondsToSelector:closeSel]) {
                 ((void (*)(id, SEL, BOOL))objc_msgSend)(host, closeSel, YES);
@@ -835,22 +844,9 @@ static CGFloat XPPrimaryPaneWidthForTotalWidth(CGFloat totalWidth) {
             animatedBounce = YES;
             gXPCustomSplitFraction = (double)targetPW / (double)totalW;
         } else {
+            // Seamless arbitrary positioning: no magnetic snapping, stop at exact finger position
             if (targetPW < minPW) targetPW = minPW;
-            CGFloat defaultPW = floor(totalW * 0.28);
-            if (defaultPW < 280.0) defaultPW = 280.0;
-            if (defaultPW > 360.0) defaultPW = 360.0;
-            CGFloat halfPW = floor(totalW * 0.50);
-            if (fabs(targetPW - defaultPW) <= 12.0) {
-                gXPCustomSplitFraction = 0.0;
-                targetPW = XPPrimaryPaneWidthForTotalWidth(totalW);
-                animatedBounce = YES;
-            } else if (fabs(targetPW - halfPW) <= 12.0) {
-                gXPCustomSplitFraction = 0.50;
-                targetPW = XPPrimaryPaneWidthForTotalWidth(totalW);
-                animatedBounce = YES;
-            } else {
-                gXPCustomSplitFraction = (double)targetPW / (double)totalW;
-            }
+            gXPCustomSplitFraction = (double)targetPW / (double)totalW;
         }
         [[NSUserDefaults standardUserDefaults] setDouble:gXPCustomSplitFraction forKey:kXPSplitPrimaryFractionKey];
         if (animatedBounce) {
@@ -858,10 +854,7 @@ static CGFloat XPPrimaryPaneWidthForTotalWidth(CGFloat totalWidth) {
             [haptic impactOccurred];
         }
         [self applySplitPrimaryWidth:targetPW animated:animatedBounce];
-        SEL performSel = NSSelectorFromString(@"performPaneLayout");
-        if ([host respondsToSelector:performSel]) {
-            ((void (*)(id, SEL))objc_msgSend)(host, performSel);
-        }
+        XPUpdateFlutterFocusAfterResize(host);
     }
 }
 
@@ -978,37 +971,397 @@ static BOOL XPIsMessageDetailTargetURL(NSURL *url) {
 
 static void XPSyncSplitDividerForHost(UIViewController *self);
 
-static BOOL XPViewControllerContainsFlutter(UIViewController *vc, int depth) {
-    if (!vc || depth > 3) return NO;
+// ---------------------------------------------------------------------------
+// 4a. Scheme A: Single-FlutterEngine Snapshot + Instant Focus Switcher
+//     Enables Messages Tab (Flutter) + Chat Detail (Flutter) dual-pane without
+//     horizontal squishing, blank panes, or touch cross-talk.
+// ---------------------------------------------------------------------------
+static const void *kXPSplitFocusCoordKey = &kXPSplitFocusCoordKey;
+
+static UIViewController *XPFindActiveFlutterVC(UIViewController *vc, int depth) {
+    if (!vc || depth > 4) return nil;
     NSString *cls = NSStringFromClass([vc class]);
-    // Native Detail containers (XDetailAdaptiveViewController / XDetailViewController) are NEVER
-    // pure Flutter pages and work cleanly in FMSplitHostViewController + Chat.
     if ([cls containsString:@"XDetail"] || [cls containsString:@"Detail"]) {
-        return NO;
+        return nil;
     }
     if ([vc isKindOfClass:[UITabBarController class]]) {
-        UIViewController *sel = ((UITabBarController *)vc).selectedViewController;
-        return XPViewControllerContainsFlutter(sel, depth + 1);
+        return XPFindActiveFlutterVC(((UITabBarController *)vc).selectedViewController, depth + 1);
     }
     if ([vc isKindOfClass:[UINavigationController class]]) {
-        UIViewController *top = ((UINavigationController *)vc).topViewController;
-        return XPViewControllerContainsFlutter(top, depth + 1);
+        return XPFindActiveFlutterVC(((UINavigationController *)vc).topViewController, depth + 1);
     }
     Class flutterCls = objc_getClass("FlutterViewController");
-    if (flutterCls && [vc isKindOfClass:flutterCls]) return YES;
-    if ([cls containsString:@"FBFlutter"] || [cls containsString:@"XFlutterViewController"]) return YES;
-    return NO;
+    if ((flutterCls && [vc isKindOfClass:flutterCls]) ||
+        [cls containsString:@"FBFlutter"] ||
+        [cls containsString:@"XFlutterViewController"]) {
+        return vc;
+    }
+    return nil;
+}
+
+static UIImage *XPCaptureCrispPaneSnapshot(UIView *view) {
+    if (!view || view.bounds.size.width < 10.0 || view.bounds.size.height < 10.0) return nil;
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.opaque = YES;
+    fmt.scale = view.window ? view.window.screen.scale : [UIScreen mainScreen].scale;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:view.bounds.size format:fmt];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        (void)ctx;
+        [[UIColor systemBackgroundColor] setFill];
+        UIRectFill(view.bounds);
+        [view drawViewHierarchyInRect:view.bounds afterScreenUpdates:NO];
+    }];
+}
+
+static void XPDetachFlutterContainer(UIViewController *vc) {
+    if (!vc) return;
+    [vc viewWillDisappear:NO];
+    [vc viewDidDisappear:NO];
+    SEL detachSel = NSSelectorFromString(@"detachFlutterEngineIfNeeded");
+    if ([vc respondsToSelector:detachSel]) {
+        ((void (*)(id, SEL))objc_msgSend)(vc, detachSel);
+    }
+}
+
+static void XPAttachFlutterContainer(UIViewController *vc) {
+    if (!vc) return;
+    [vc viewWillAppear:NO];
+    [vc viewDidAppear:NO];
+    SEL attachSel = NSSelectorFromString(@"attatchFlutterEngine");
+    if ([vc respondsToSelector:attachSel]) {
+        ((void (*)(id, SEL))objc_msgSend)(vc, attachSel);
+    }
+    SEL metricsSel = NSSelectorFromString(@"updateViewportMetrics");
+    if ([vc respondsToSelector:metricsSel]) {
+        ((void (*)(id, SEL))objc_msgSend)(vc, metricsSel);
+    }
+    SEL surfSel = NSSelectorFromString(@"surfaceUpdated:");
+    if ([vc respondsToSelector:surfSel]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(vc, surfSel, YES);
+    }
+}
+
+@interface XPSplitSnapshotCoverView : UIView
+@property (nonatomic, assign) NSInteger side; // 0 = left/primary, 1 = right/secondary
+@property (nonatomic, strong) UIImageView *snapshotView;
+@property (nonatomic, copy) void (^onActivate)(NSInteger side);
+@end
+
+@implementation XPSplitSnapshotCoverView
+
+- (instancetype)initWithSide:(NSInteger)side {
+    self = [super initWithFrame:CGRectZero];
+    if (self) {
+        _side = side;
+        self.backgroundColor = [UIColor systemBackgroundColor];
+        self.clipsToBounds = YES;
+        self.userInteractionEnabled = YES;
+
+        _snapshotView = [[UIImageView alloc] initWithFrame:CGRectZero];
+        // TopLeft + clipsToBounds guarantees 1:1 crisp pixels and NEVER horizontally squishes!
+        _snapshotView.contentMode = UIViewContentModeTopLeft;
+        _snapshotView.clipsToBounds = YES;
+        _snapshotView.userInteractionEnabled = NO;
+        [self addSubview:_snapshotView];
+    }
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    self.snapshotView.frame = self.bounds;
+}
+
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)touches; (void)event;
+    if (self.onActivate) {
+        self.onActivate(self.side);
+    }
+}
+
+@end
+
+@interface XPSplitFlutterFocusCoordinator : NSObject
+@property (nonatomic, weak) UIViewController *hostVC;
+@property (nonatomic, strong) XPSplitSnapshotCoverView *leftCover;
+@property (nonatomic, strong) XPSplitSnapshotCoverView *rightCover;
+@property (nonatomic, assign) NSInteger activeSide; // 0 = left, 1 = right
+@property (nonatomic, assign) BOOL switching;
+@end
+
+@implementation XPSplitFlutterFocusCoordinator
+
+- (instancetype)initWithHostVC:(UIViewController *)hostVC {
+    self = [super init];
+    if (self) {
+        _hostVC = hostVC;
+        _activeSide = 1; // right chat active by default when entering dual-pane
+        __weak typeof(self) weakSelf = self;
+        _leftCover = [[XPSplitSnapshotCoverView alloc] initWithSide:0];
+        _leftCover.hidden = YES;
+        _leftCover.onActivate = ^(NSInteger side) {
+            [weakSelf activateSide:side];
+        };
+        _rightCover = [[XPSplitSnapshotCoverView alloc] initWithSide:1];
+        _rightCover.hidden = YES;
+        _rightCover.onActivate = ^(NSInteger side) {
+            [weakSelf activateSide:side];
+        };
+    }
+    return self;
+}
+
+- (UINavigationController *)primaryNav {
+    UIViewController *h = self.hostVC;
+    return (h && [h respondsToSelector:@selector(primaryNavigationController)])
+        ? ((id (*)(id, SEL))objc_msgSend)(h, @selector(primaryNavigationController))
+        : nil;
+}
+
+- (UINavigationController *)secondaryNav {
+    UIViewController *h = self.hostVC;
+    return (h && [h respondsToSelector:@selector(secondaryNavigationController)])
+        ? ((id (*)(id, SEL))objc_msgSend)(h, @selector(secondaryNavigationController))
+        : nil;
+}
+
+- (BOOL)isDualFlutterActive {
+    UINavigationController *pri = [self primaryNav];
+    UINavigationController *sec = [self secondaryNav];
+    if (!pri || !sec || !sec.isViewLoaded || sec.view.hidden || sec.viewControllers.count == 0) return NO;
+    return (XPFindActiveFlutterVC(pri, 0) != nil && XPFindActiveFlutterVC(sec, 0) != nil);
+}
+
+- (void)captureLeftSnapshotNow {
+    UINavigationController *pri = [self primaryNav];
+    if (pri && pri.isViewLoaded) {
+        UIImage *img = XPCaptureCrispPaneSnapshot(pri.view);
+        if (img) {
+            self.leftCover.snapshotView.image = img;
+        }
+    }
+}
+
+- (void)activateSide:(NSInteger)targetSide {
+    if (self.switching || ![self isDualFlutterActive]) return;
+    UINavigationController *pri = [self primaryNav];
+    UINavigationController *sec = [self secondaryNav];
+    UIViewController *leftFlutter = XPFindActiveFlutterVC(pri, 0);
+    UIViewController *rightFlutter = XPFindActiveFlutterVC(sec, 0);
+    if (!leftFlutter || !rightFlutter) return;
+
+    if (self.activeSide == targetSide) {
+        [self syncCoversForDualPane:YES];
+        return;
+    }
+
+    self.switching = YES;
+    UIViewController *oldFlutter = (self.activeSide == 0) ? leftFlutter : rightFlutter;
+    UIViewController *newFlutter = (targetSide == 0) ? leftFlutter : rightFlutter;
+    UIView *oldPaneView = (self.activeSide == 0) ? pri.view : sec.view;
+    XPSplitSnapshotCoverView *oldCover = (self.activeSide == 0) ? self.leftCover : self.rightCover;
+    XPSplitSnapshotCoverView *newCover = (targetSide == 0) ? self.leftCover : self.rightCover;
+
+    // 1. Freeze the outgoing active pane into a 1:1 crisp snapshot before detaching FlutterEngine
+    UIImage *snap = XPCaptureCrispPaneSnapshot(oldPaneView);
+    if (snap) {
+        oldCover.snapshotView.image = snap;
+    }
+    if (oldCover.superview != oldPaneView) [oldPaneView addSubview:oldCover];
+    oldCover.frame = oldPaneView.bounds;
+    oldCover.hidden = NO;
+    oldCover.alpha = 1.0;
+    [oldPaneView bringSubviewToFront:oldCover];
+
+    // 2. Hand FlutterEngine cleanly from old container to newly touched container
+    XPDetachFlutterContainer(oldFlutter);
+    XPAttachFlutterContainer(newFlutter);
+    self.activeSide = targetSide;
+
+    // 3. Reveal newly active pane after 1 frame so Flutter paints without blank flash
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __strong typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [UIView animateWithDuration:0.08 animations:^{
+            newCover.alpha = 0.0;
+        } completion:^(BOOL finished) {
+            (void)finished;
+            newCover.hidden = YES;
+            newCover.alpha = 1.0;
+            strongSelf.switching = NO;
+        }];
+    });
+}
+
+- (void)syncCoversForDualPane:(BOOL)dual {
+    UINavigationController *pri = [self primaryNav];
+    UINavigationController *sec = [self secondaryNav];
+    if (!dual || ![self isDualFlutterActive]) {
+        self.leftCover.hidden = YES;
+        self.rightCover.hidden = YES;
+        return;
+    }
+    if (pri && pri.isViewLoaded) {
+        if (self.leftCover.superview != pri.view) [pri.view addSubview:self.leftCover];
+        self.leftCover.frame = pri.view.bounds;
+        self.leftCover.hidden = (self.activeSide == 0);
+        if (!self.leftCover.hidden) [pri.view bringSubviewToFront:self.leftCover];
+    }
+    if (sec && sec.isViewLoaded) {
+        if (self.rightCover.superview != sec.view) [sec.view addSubview:self.rightCover];
+        self.rightCover.frame = sec.view.bounds;
+        self.rightCover.hidden = (self.activeSide == 1);
+        if (!self.rightCover.hidden) [sec.view bringSubviewToFront:self.rightCover];
+    }
+}
+
+- (void)prepareForClosingSecondary {
+    self.leftCover.hidden = YES;
+    self.rightCover.hidden = YES;
+    UINavigationController *pri = [self primaryNav];
+    UINavigationController *sec = [self secondaryNav];
+    UIViewController *rightFlutter = XPFindActiveFlutterVC(sec, 0);
+    UIViewController *leftFlutter = XPFindActiveFlutterVC(pri, 0);
+    if (rightFlutter && leftFlutter && self.activeSide == 1) {
+        XPDetachFlutterContainer(rightFlutter);
+        XPAttachFlutterContainer(leftFlutter);
+        self.activeSide = 0;
+    }
+}
+
+- (void)refreshActiveFlutterViewport {
+    if (![self isDualFlutterActive]) return;
+    UINavigationController *pane = (self.activeSide == 0) ? [self primaryNav] : [self secondaryNav];
+    UIViewController *activeFlutter = XPFindActiveFlutterVC(pane, 0);
+    if (activeFlutter) {
+        SEL metricsSel = NSSelectorFromString(@"updateViewportMetrics");
+        if ([activeFlutter respondsToSelector:metricsSel]) {
+            ((void (*)(id, SEL))objc_msgSend)(activeFlutter, metricsSel);
+        }
+    }
+    [self syncCoversForDualPane:YES];
+}
+
+@end
+
+static XPSplitFlutterFocusCoordinator *XPGetSplitFocusCoordinator(UIViewController *host, BOOL create) {
+    if (!host) return nil;
+    XPSplitFlutterFocusCoordinator *coord = objc_getAssociatedObject(host, kXPSplitFocusCoordKey);
+    if (!coord && create) {
+        coord = [[XPSplitFlutterFocusCoordinator alloc] initWithHostVC:host];
+        objc_setAssociatedObject(host, kXPSplitFocusCoordKey, coord, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return coord;
+}
+
+static void XPNotifyFlutterFocusBeforeClose(UIViewController *host) {
+    XPSplitFlutterFocusCoordinator *coord = XPGetSplitFocusCoordinator(host, NO);
+    if (coord) {
+        [coord prepareForClosingSecondary];
+    }
+}
+
+static void XPUpdateFlutterFocusAfterResize(UIViewController *host) {
+    XPSplitFlutterFocusCoordinator *coord = XPGetSplitFocusCoordinator(host, NO);
+    if (coord) {
+        [coord refreshActiveFlutterViewport];
+    }
+}
+
+static BOOL XPIsMessagesTabRootVC(UIViewController *vc) {
+    if (!vc) return NO;
+    if ([vc isKindOfClass:[UITabBarController class]]) return YES;
+    NSString *cls = NSStringFromClass([vc class]);
+    return ([cls containsString:@"TabBar"] ||
+            [cls containsString:@"ConversationList"] ||
+            [cls containsString:@"ListMessage"] ||
+            [cls containsString:@"MessageCenter"]);
 }
 
 static IMP orig_FMSplitRouter_tryPush = NULL;
 static BOOL hook_FMSplitRouter_tryPush(id self, SEL _cmd, UIViewController *targetVC, UINavigationController *fromNav, NSURL *routeURL, NSDictionary *routeQuery, BOOL animated) {
-    // FlutterBoost uses a single shared FlutterEngine: two FlutterViewControllers cannot be
-    // live side-by-side simultaneously (the second steals the engine, leaving the first as a
-    // horizontally squished snapshot or blank with touch cross-talk). Never split Flutter+Flutter.
-    if (XPIsPadDevice() && targetVC && fromNav) {
-        UIViewController *top = fromNav.topViewController;
-        if (XPViewControllerContainsFlutter(top, 0) && XPViewControllerContainsFlutter(targetVC, 0)) {
-            return NO;
+    // Enable Scheme A dual-pane for Messages Tab (Flutter) -> Chat Detail (Flutter) on wide iPad
+    if (XPIsPadDevice() && targetVC && fromNav && fromNav.isViewLoaded &&
+        fromNav.view.bounds.size.width >= 860.0 && XPIsMessageDetailTargetURL(routeURL)) {
+        Class hostCls = objc_getClass("FMSplitHostViewController");
+        UIViewController *existingHost = nil;
+        if (hostCls) {
+            SEL hostForSel = NSSelectorFromString(@"hostForViewController:");
+            if ([hostCls respondsToSelector:hostForSel]) {
+                existingHost = ((id (*)(id, SEL, id))objc_msgSend)(hostCls, hostForSel, fromNav);
+            }
+            if (!existingHost && [fromNav.topViewController isKindOfClass:hostCls]) {
+                existingHost = fromNav.topViewController;
+            }
+        }
+        if (existingHost) {
+            XPSplitFlutterFocusCoordinator *coord = XPGetSplitFocusCoordinator(existingHost, YES);
+            if (coord.activeSide == 0) {
+                [coord captureLeftSnapshotNow];
+                UIViewController *leftFlutter = XPFindActiveFlutterVC([coord primaryNav], 0);
+                if (leftFlutter) XPDetachFlutterContainer(leftFlutter);
+            }
+            SEL showSecSel = NSSelectorFromString(@"showSecondaryViewController:animated:");
+            if ([existingHost respondsToSelector:showSecSel]) {
+                ((void (*)(id, SEL, id, BOOL))objc_msgSend)(existingHost, showSecSel, targetVC, animated);
+            }
+            coord.activeSide = 1;
+            [coord syncCoversForDualPane:YES];
+            XPSyncSplitDividerForHost(existingHost);
+            return YES;
+        }
+        if (fromNav.viewControllers.count == 1 && XPIsMessagesTabRootVC(fromNav.topViewController) && hostCls) {
+            UIViewController *primaryRoot = fromNav.topViewController;
+            SEL initPriSel = NSSelectorFromString(@"initWithPrimaryViewController:");
+            if ([hostCls instancesRespondToSelector:initPriSel]) {
+                CGFloat w = fromNav.view.bounds.size.width;
+                CGFloat h = fromNav.view.bounds.size.height;
+                CGFloat pw = XPPrimaryPaneWidthForTotalWidth(w);
+
+                UIViewController *splitHost = ((id (*)(id, SEL, id))objc_msgSend)([hostCls alloc], initPriSel, primaryRoot);
+                if (splitHost) {
+                    double frac = (double)pw / (double)w;
+                    SEL setDrawerSel = NSSelectorFromString(@"setFm_drawerPresentation:");
+                    if ([splitHost respondsToSelector:setDrawerSel]) {
+                        ((void (*)(id, SEL, BOOL))objc_msgSend)(splitHost, setDrawerSel, NO);
+                    }
+                    SEL setMinPri = NSSelectorFromString(@"setMinimumPrimaryWidth:");
+                    SEL setMinSec = NSSelectorFromString(@"setMinimumSecondaryWidth:");
+                    SEL cfgSel = NSSelectorFromString(@"configurePrimaryWidthFraction:showsTargetWhenSinglePage:reservesTargetHeaderTopInset:");
+                    if ([splitHost respondsToSelector:setMinPri]) ((void (*)(id, SEL, double))objc_msgSend)(splitHost, setMinPri, 240.0);
+                    if ([splitHost respondsToSelector:setMinSec]) ((void (*)(id, SEL, double))objc_msgSend)(splitHost, setMinSec, 360.0);
+                    if ([splitHost respondsToSelector:cfgSel]) ((void (*)(id, SEL, double, BOOL, BOOL))objc_msgSend)(splitHost, cfgSel, frac, YES, NO);
+
+                    [fromNav setViewControllers:@[splitHost] animated:NO];
+
+                    // Layout left pane at exact target width pw and capture crisp 1:1 snapshot before handing engine to right chat
+                    XPSplitFlutterFocusCoordinator *coord = XPGetSplitFocusCoordinator(splitHost, YES);
+                    UINavigationController *priNav = [coord primaryNav];
+                    if (priNav && priNav.isViewLoaded) {
+                        priNav.view.frame = CGRectMake(0.0, 0.0, pw, h);
+                        [priNav.view layoutIfNeeded];
+                        UIViewController *leftFlutter = XPFindActiveFlutterVC(priNav, 0);
+                        if (leftFlutter) {
+                            SEL metricsSel = NSSelectorFromString(@"updateViewportMetrics");
+                            if ([leftFlutter respondsToSelector:metricsSel]) {
+                                ((void (*)(id, SEL))objc_msgSend)(leftFlutter, metricsSel);
+                            }
+                        }
+                        [coord captureLeftSnapshotNow];
+                        if (leftFlutter) XPDetachFlutterContainer(leftFlutter);
+                    }
+
+                    SEL showSecSel = NSSelectorFromString(@"showSecondaryViewController:animated:");
+                    if ([splitHost respondsToSelector:showSecSel]) {
+                        ((void (*)(id, SEL, id, BOOL))objc_msgSend)(splitHost, showSecSel, targetVC, animated);
+                    }
+                    coord.activeSide = 1;
+                    [coord syncCoversForDualPane:YES];
+                    XPSyncSplitDividerForHost(splitHost);
+                    return YES;
+                }
+            }
         }
     }
     return orig_FMSplitRouter_tryPush
@@ -1018,15 +1371,9 @@ static BOOL hook_FMSplitRouter_tryPush(id self, SEL _cmd, UIViewController *targ
 
 static IMP orig_FMSplitRouter_ruleForSource = NULL;
 static id hook_FMSplitRouter_ruleForSource(id self, SEL _cmd, UIViewController *source, NSURL *targetURL) {
-    id rule = orig_FMSplitRouter_ruleForSource
+    return orig_FMSplitRouter_ruleForSource
         ? ((id (*)(id, SEL, id, id))orig_FMSplitRouter_ruleForSource)(self, _cmd, source, targetURL)
         : nil;
-    if (!XPIsPadDevice()) return rule;
-    // Do not force-split when source is Flutter (e.g. Messages tab) to avoid single-FlutterEngine conflict.
-    if (rule && XPViewControllerContainsFlutter(source, 0) && XPIsMessageDetailTargetURL(targetURL)) {
-        return nil;
-    }
-    return rule;
 }
 
 static IMP orig_FMSplit_resolvePrimarySecondary = NULL;
@@ -1074,6 +1421,10 @@ static void XPSyncSplitDividerForHost(UIViewController *self) {
         ? CGRectGetMaxX(priNav.view.frame)
         : XPPrimaryPaneWidthForTotalWidth(bounds.size.width);
     XPUpdateSplitDividerInHost(self, dual, splitX);
+    XPSplitFlutterFocusCoordinator *coord = XPGetSplitFocusCoordinator(self, NO);
+    if (coord) {
+        [coord syncCoversForDualPane:dual];
+    }
 }
 
 static IMP orig_FMSplit_performPaneLayout = NULL;
@@ -1102,6 +1453,7 @@ static void hook_FMRoot_tabBarDidSelect(UIViewController *self, SEL _cmd, id tab
             if ([NSStringFromClass([vc class]) isEqualToString:@"FMSplitHostViewController"]) {
                 SEL closeSel = NSSelectorFromString(@"closeSecondaryAnimated:");
                 if ([vc respondsToSelector:closeSel] && XPHasActiveSplitSecondaryInVC(vc)) {
+                    XPNotifyFlutterFocusBeforeClose(vc);
                     ((void (*)(id, SEL, BOOL))objc_msgSend)(vc, closeSel, NO);
                 }
             }
