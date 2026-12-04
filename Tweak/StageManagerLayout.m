@@ -556,18 +556,411 @@ static void hook_FMRoot_willTransition(UIViewController *self, SEL _cmd, CGSize 
 }
 
 // ---------------------------------------------------------------------------
-// 4. FMSplitHostViewController (Scheme A: >= 860pt dual-pane, < 860pt single)
+// 4. FMSplitHostViewController, FMSplitEnvironment, FMSplitRouter & Draggable Divider
+//    (Scheme A: >= 860pt dual-pane with iPadOS-style draggable handle, < 860pt single)
 // ---------------------------------------------------------------------------
+static double gXPCustomSplitFraction = 0.0; // 0.0 = default (~28% left list, ~72% right chat)
+static NSString *const kXPSplitPrimaryFractionKey = @"XianyuPad.SplitPrimaryFraction";
+static const void *kXPSplitDividerKey = &kXPSplitDividerKey;
+
 static CGFloat XPPrimaryPaneWidthForTotalWidth(CGFloat totalWidth) {
-    // Conversation list occupies the smaller left portion (~28%, 300-370pt),
-    // leaving >= 65% (at least 540pt) for chat detail on the right.
-    CGFloat pw = floor(totalWidth * 0.28);
-    if (pw < 300.0) pw = 300.0;
-    if (pw > 370.0) pw = 370.0;
-    if (totalWidth - pw < 540.0) {
-        pw = MAX(280.0, totalWidth - 540.0);
+    if (totalWidth <= 0.0) return 300.0;
+    CGFloat minPrimary = 240.0;
+    CGFloat minSecondary = 360.0;
+    CGFloat maxPrimary = MAX(minPrimary, totalWidth - minSecondary);
+    CGFloat pw = 0.0;
+    if (gXPCustomSplitFraction >= 0.18 && gXPCustomSplitFraction <= 0.72) {
+        pw = floor(totalWidth * gXPCustomSplitFraction);
+    } else {
+        // Default: conversation list occupies the smaller left portion (~28%, 280-360pt),
+        // leaving ~72% (at least 540pt) for chat detail on the right.
+        pw = floor(totalWidth * 0.28);
+        if (pw < 280.0) pw = 280.0;
+        if (pw > 360.0) pw = 360.0;
+        if (totalWidth - pw < 540.0) {
+            pw = MAX(260.0, totalWidth - 540.0);
+        }
     }
+    if (pw < minPrimary) pw = minPrimary;
+    if (pw > maxPrimary) pw = maxPrimary;
     return pw;
+}
+
+@interface XPSplitDividerView : UIView
+@property (nonatomic, weak) UIViewController *hostVC;
+@property (nonatomic, strong) UIView *hairlineView;
+@property (nonatomic, strong) UIView *pillContainer;
+@property (nonatomic, strong) UIView *pillGrabber;
+@property (nonatomic, assign) CGFloat dragStartPrimaryWidth;
+@property (nonatomic, assign) BOOL isDragging;
+@end
+
+@implementation XPSplitDividerView
+
+- (instancetype)initWithHostVC:(UIViewController *)hostVC {
+    self = [super initWithFrame:CGRectMake(0, 0, 28.0, 200.0)];
+    if (self) {
+        _hostVC = hostVC;
+        self.backgroundColor = [UIColor clearColor];
+        self.userInteractionEnabled = YES;
+        self.exclusiveTouch = YES;
+
+        _hairlineView = [[UIView alloc] init];
+        _hairlineView.backgroundColor = [UIColor separatorColor];
+        _hairlineView.userInteractionEnabled = NO;
+        [self addSubview:_hairlineView];
+
+        // Mimic iPadOS Split View vertical capsule divider grabber
+        _pillContainer = [[UIView alloc] init];
+        _pillContainer.layer.cornerRadius = 7.0;
+        _pillContainer.layer.borderWidth = 0.5;
+        _pillContainer.layer.shadowColor = [UIColor blackColor].CGColor;
+        _pillContainer.layer.shadowOpacity = 0.14f;
+        _pillContainer.layer.shadowOffset = CGSizeMake(0.0, 1.0);
+        _pillContainer.layer.shadowRadius = 4.0;
+        _pillContainer.userInteractionEnabled = NO;
+        [self addSubview:_pillContainer];
+
+        _pillGrabber = [[UIView alloc] init];
+        _pillGrabber.layer.cornerRadius = 2.0;
+        _pillGrabber.userInteractionEnabled = NO;
+        [_pillContainer addSubview:_pillGrabber];
+
+        [self updateThemeColors];
+
+        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
+        pan.maximumNumberOfTouches = 1;
+        [self addGestureRecognizer:pan];
+
+        UITapGestureRecognizer *doubleTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleDoubleTap:)];
+        doubleTap.numberOfTapsRequired = 2;
+        [self addGestureRecognizer:doubleTap];
+    }
+    return self;
+}
+
+- (void)updateThemeColors {
+    BOOL dark = (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
+    if (self.isDragging) {
+        self.hairlineView.backgroundColor = dark
+            ? [UIColor colorWithRed:1.0 green:0.88 blue:0.20 alpha:0.85]
+            : [UIColor colorWithRed:0.95 green:0.75 blue:0.05 alpha:0.90];
+        self.pillContainer.backgroundColor = dark
+            ? [UIColor colorWithWhite:0.24 alpha:0.96]
+            : [UIColor colorWithWhite:1.0 alpha:0.98];
+        self.pillContainer.layer.borderColor = dark
+            ? [UIColor colorWithRed:1.0 green:0.88 blue:0.20 alpha:0.65].CGColor
+            : [UIColor colorWithRed:0.90 green:0.70 blue:0.05 alpha:0.55].CGColor;
+        self.pillGrabber.backgroundColor = dark
+            ? [UIColor colorWithRed:1.0 green:0.90 blue:0.25 alpha:1.0]
+            : [UIColor colorWithWhite:0.15 alpha:0.92];
+    } else {
+        self.hairlineView.backgroundColor = [UIColor separatorColor];
+        self.pillContainer.backgroundColor = dark
+            ? [UIColor colorWithWhite:0.18 alpha:0.88]
+            : [UIColor colorWithWhite:1.0 alpha:0.92];
+        self.pillContainer.layer.borderColor = dark
+            ? [UIColor colorWithWhite:1.0 alpha:0.16].CGColor
+            : [UIColor colorWithWhite:0.0 alpha:0.10].CGColor;
+        self.pillGrabber.backgroundColor = dark
+            ? [UIColor colorWithWhite:0.72 alpha:0.90]
+            : [UIColor colorWithWhite:0.55 alpha:0.85];
+    }
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    [self updateThemeColors];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.bounds.size.width;
+    CGFloat h = self.bounds.size.height;
+    CGFloat px = 1.0 / MAX(1.0, self.window ? self.window.screen.scale : 2.0);
+    CGFloat lineW = self.isDragging ? 2.0 : MAX(px, 1.0);
+    self.hairlineView.frame = CGRectMake((w - lineW) * 0.5, 0.0, lineW, h);
+    CGFloat pillW = 14.0;
+    CGFloat pillH = 50.0;
+    self.pillContainer.frame = CGRectMake((w - pillW) * 0.5, floor((h - pillH) * 0.5), pillW, pillH);
+    self.pillGrabber.frame = CGRectMake((pillW - 4.0) * 0.5, (pillH - 28.0) * 0.5, 4.0, 28.0);
+}
+
+- (void)applySplitPrimaryWidth:(CGFloat)pw animated:(BOOL)animated {
+    UIViewController *host = self.hostVC;
+    if (!host || !host.isViewLoaded) return;
+    CGRect bounds = host.view.bounds;
+    if (bounds.size.width < 860.0) return;
+
+    void (^applyFrames)(void) = ^{
+        if ([NSStringFromClass([host class]) isEqualToString:@"FMSplitHostViewController"]) {
+            UINavigationController *priNav = [host respondsToSelector:@selector(primaryNavigationController)]
+                ? ((id (*)(id, SEL))objc_msgSend)(host, @selector(primaryNavigationController))
+                : nil;
+            UINavigationController *secNav = [host respondsToSelector:@selector(secondaryNavigationController)]
+                ? ((id (*)(id, SEL))objc_msgSend)(host, @selector(secondaryNavigationController))
+                : nil;
+            UIView *sep = [host respondsToSelector:@selector(separatorView)]
+                ? ((id (*)(id, SEL))objc_msgSend)(host, @selector(separatorView))
+                : nil;
+            if (priNav && priNav.isViewLoaded) {
+                priNav.view.frame = CGRectMake(0.0, 0.0, pw, bounds.size.height);
+                [priNav.view setNeedsLayout];
+                [priNav.topViewController.viewIfLoaded setNeedsLayout];
+            }
+            if (secNav && secNav.isViewLoaded) {
+                CGFloat secY = secNav.view.frame.origin.y;
+                CGFloat secH = bounds.size.height - secY;
+                if (secY < 0.0 || secY > 120.0 || secH < 100.0) { secY = 0.0; secH = bounds.size.height; }
+                secNav.view.frame = CGRectMake(pw, secY, bounds.size.width - pw, secH);
+                [secNav.view setNeedsLayout];
+                [secNav.topViewController.viewIfLoaded setNeedsLayout];
+            }
+            if (sep) {
+                sep.frame = CGRectMake(pw - 0.5, 0.0, 1.0, bounds.size.height);
+            }
+            self.frame = CGRectMake(pw - 14.0, 0.0, 28.0, bounds.size.height);
+        } else {
+            // ParallelViewController fallback
+            SEL reloadSel = NSSelectorFromString(@"reloadWithAutoAdjustRightViewController:");
+            if ([host respondsToSelector:reloadSel]) {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(host, reloadSel, NO);
+            }
+            self.frame = CGRectMake(pw - 14.0, 0.0, 28.0, bounds.size.height);
+        }
+    };
+
+    if (animated) {
+        [UIView animateWithDuration:0.22 delay:0.0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+            applyFrames();
+            [host.view layoutIfNeeded];
+        } completion:nil];
+    } else {
+        applyFrames();
+    }
+}
+
+- (void)handlePan:(UIPanGestureRecognizer *)pan {
+    UIViewController *host = self.hostVC;
+    if (!host || !host.isViewLoaded) return;
+    CGFloat totalW = host.view.bounds.size.width;
+    if (totalW < 860.0) return;
+
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        self.dragStartPrimaryWidth = XPPrimaryPaneWidthForTotalWidth(totalW);
+        self.isDragging = YES;
+        [self updateThemeColors];
+        [self setNeedsLayout];
+        UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        [haptic impactOccurred];
+        [UIView animateWithDuration:0.14 animations:^{
+            self.pillContainer.transform = CGAffineTransformMakeScale(1.16, 1.08);
+        }];
+    } else if (pan.state == UIGestureRecognizerStateChanged) {
+        CGPoint t = [pan translationInView:host.view];
+        CGFloat minPW = 240.0;
+        CGFloat maxPW = MAX(minPW, totalW - 360.0);
+        CGFloat newPW = floor(self.dragStartPrimaryWidth + t.x);
+        if (newPW < minPW) newPW = minPW;
+        if (newPW > maxPW) newPW = maxPW;
+        gXPCustomSplitFraction = (double)newPW / (double)totalW;
+        [self applySplitPrimaryWidth:newPW animated:NO];
+    } else if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
+        self.isDragging = NO;
+        CGFloat curPW = XPPrimaryPaneWidthForTotalWidth(totalW);
+        CGFloat defaultPW = floor(totalW * 0.28);
+        if (defaultPW < 280.0) defaultPW = 280.0;
+        if (defaultPW > 360.0) defaultPW = 360.0;
+        CGFloat halfPW = floor(totalW * 0.50);
+        BOOL snapped = NO;
+        if (fabs(curPW - defaultPW) <= 14.0) {
+            gXPCustomSplitFraction = 0.0; // snap to default (~28%)
+            curPW = XPPrimaryPaneWidthForTotalWidth(totalW);
+            snapped = YES;
+        } else if (fabs(curPW - halfPW) <= 14.0) {
+            gXPCustomSplitFraction = 0.50;
+            curPW = XPPrimaryPaneWidthForTotalWidth(totalW);
+            snapped = YES;
+        }
+        [[NSUserDefaults standardUserDefaults] setDouble:gXPCustomSplitFraction forKey:kXPSplitPrimaryFractionKey];
+        if (snapped) {
+            UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+            [haptic impactOccurred];
+        }
+        [self updateThemeColors];
+        [self setNeedsLayout];
+        [UIView animateWithDuration:0.16 animations:^{
+            self.pillContainer.transform = CGAffineTransformIdentity;
+        }];
+        [self applySplitPrimaryWidth:curPW animated:snapped];
+        SEL performSel = NSSelectorFromString(@"performPaneLayout");
+        if ([host respondsToSelector:performSel]) {
+            ((void (*)(id, SEL))objc_msgSend)(host, performSel);
+        }
+    }
+}
+
+- (void)handleDoubleTap:(UITapGestureRecognizer *)tap {
+    (void)tap;
+    UIViewController *host = self.hostVC;
+    if (!host || !host.isViewLoaded) return;
+    CGFloat totalW = host.view.bounds.size.width;
+    if (totalW < 860.0) return;
+    gXPCustomSplitFraction = 0.0;
+    [[NSUserDefaults standardUserDefaults] setDouble:0.0 forKey:kXPSplitPrimaryFractionKey];
+    UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    [haptic impactOccurred];
+    CGFloat pw = XPPrimaryPaneWidthForTotalWidth(totalW);
+    [self applySplitPrimaryWidth:pw animated:YES];
+    SEL performSel = NSSelectorFromString(@"performPaneLayout");
+    if ([host respondsToSelector:performSel]) {
+        ((void (*)(id, SEL))objc_msgSend)(host, performSel);
+    }
+}
+
+@end
+
+static void XPUpdateSplitDividerInHost(UIViewController *host, BOOL showDualPane, CGFloat splitX) {
+    if (!XPIsPadDevice() || !host || !host.isViewLoaded) return;
+    XPSplitDividerView *divider = objc_getAssociatedObject(host, kXPSplitDividerKey);
+    if (!showDualPane) {
+        if (divider && !divider.hidden) divider.hidden = YES;
+        return;
+    }
+    if (!divider) {
+        divider = [[XPSplitDividerView alloc] initWithHostVC:host];
+        [host.view addSubview:divider];
+        objc_setAssociatedObject(host, kXPSplitDividerKey, divider, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (divider.superview != host.view) {
+        [host.view addSubview:divider];
+    }
+    divider.hidden = NO;
+    CGRect targetFrame = CGRectMake(splitX - 14.0, 0.0, 28.0, host.view.bounds.size.height);
+    if (!CGRectEqualToRect(divider.frame, targetFrame)) {
+        divider.frame = targetFrame;
+    }
+    if (host.view.subviews.lastObject != divider) {
+        [host.view bringSubviewToFront:divider];
+    }
+}
+
+static IMP orig_FMSplitEnv_allowsSplit = NULL;
+static BOOL hook_FMSplitEnv_allowsSplit(id self, SEL _cmd, UIView *view) {
+    if (!XPIsPadDevice()) {
+        return orig_FMSplitEnv_allowsSplit
+            ? ((BOOL (*)(id, SEL, id))orig_FMSplitEnv_allowsSplit)(self, _cmd, view)
+            : NO;
+    }
+    if (!view || !view.window) return NO;
+    return view.bounds.size.width >= 860.0;
+}
+
+static IMP orig_FMSplitEnv_resolveFrames = NULL;
+static BOOL hook_FMSplitEnv_resolveFrames(id self, SEL _cmd, UIView *view, double fraction, double minPrimary, double minSecondary, CGRect *primaryFrame, CGRect *secondaryFrame) {
+    if (!XPIsPadDevice()) {
+        return orig_FMSplitEnv_resolveFrames
+            ? ((BOOL (*)(id, SEL, id, double, double, double, CGRect *, CGRect *))orig_FMSplitEnv_resolveFrames)(self, _cmd, view, fraction, minPrimary, minSecondary, primaryFrame, secondaryFrame)
+            : NO;
+    }
+    if (!view || !view.window) return NO;
+    CGRect b = view.bounds;
+    if (b.size.width < 860.0 || b.size.height < 200.0) {
+        if (primaryFrame) *primaryFrame = b;
+        if (secondaryFrame) *secondaryFrame = CGRectZero;
+        return NO;
+    }
+    CGFloat pw = XPPrimaryPaneWidthForTotalWidth(b.size.width);
+    if (primaryFrame) *primaryFrame = CGRectMake(b.origin.x, b.origin.y, pw, b.size.height);
+    if (secondaryFrame) *secondaryFrame = CGRectMake(b.origin.x + pw, b.origin.y, b.size.width - pw, b.size.height);
+    return YES;
+}
+
+static BOOL XPIsMessageListSourceVC(UIViewController *vc) {
+    if (!vc) return NO;
+    NSString *cls = NSStringFromClass([vc class]);
+    if ([cls containsString:@"ConversationList"] ||
+        [cls containsString:@"ListMessage"] ||
+        [cls containsString:@"MessageCenter"] ||
+        [cls containsString:@"MessageTab"]) {
+        return YES;
+    }
+    // Check Flutter-based Messages tab root (fleamarket://message?flutter=true)
+    if ([vc isKindOfClass:objc_getClass("FlutterViewController")]) {
+        UIViewController *p = vc.parentViewController;
+        while (p) {
+            if ([p isKindOfClass:[UITabBarController class]]) {
+                UITabBarController *tbc = (UITabBarController *)p;
+                NSUInteger idx = tbc.selectedIndex;
+                // In Xianyu bottom tab bar, index 3 (4th tab) is 消息
+                if (idx == 3 || (tbc.viewControllers.count >= 4 && idx == tbc.viewControllers.count - 2)) {
+                    return YES;
+                }
+                break;
+            }
+            p = p.parentViewController;
+        }
+    }
+    return NO;
+}
+
+static BOOL XPIsMessageDetailTargetURL(NSURL *url) {
+    if (!url) return NO;
+    NSString *scheme = url.scheme.lowercaseString;
+    if (![scheme isEqualToString:@"fleamarket"]) return NO;
+    NSString *host = url.host.lowercaseString;
+    if (host.length == 0) return NO;
+    static NSSet<NSString *> *sChatHosts = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sChatHosts = [NSSet setWithArray:@[
+            @"chat_message",
+            @"message_chat",
+            @"custom_chat",
+            @"message_secondary_page",
+            @"message_system",
+            @"message_comment",
+            @"important_message_list_page",
+            @"group_chat_selection",
+            @"msg_action"
+        ]];
+    });
+    return [sChatHosts containsObject:host];
+}
+
+static IMP orig_FMSplitRouter_ruleForSource = NULL;
+static id hook_FMSplitRouter_ruleForSource(id self, SEL _cmd, UIViewController *source, NSURL *targetURL) {
+    id rule = orig_FMSplitRouter_ruleForSource
+        ? ((id (*)(id, SEL, id, id))orig_FMSplitRouter_ruleForSource)(self, _cmd, source, targetURL)
+        : nil;
+    if (!XPIsPadDevice()) return rule;
+    if (!rule && XPIsMessageListSourceVC(source) && XPIsMessageDetailTargetURL(targetURL)) {
+        Class ruleCls = objc_getClass("FMSplitRouteRule");
+        SEL initSel = NSSelectorFromString(@"initWithSourceViewControllerClass:targetURLScheme:targetURLHosts:");
+        if (ruleCls && [ruleCls instancesRespondToSelector:initSel]) {
+            NSArray *hosts = targetURL.host.length > 0 ? @[targetURL.host] : @[@"chat_message", @"message_chat", @"custom_chat"];
+            rule = ((id (*)(id, SEL, Class, id, id))objc_msgSend)([ruleCls alloc], initSel, [source class], @"fleamarket", hosts);
+            if (rule) {
+                CGFloat w = XPActiveWindowSize().width;
+                double frac = (w >= 860.0) ? ((double)XPPrimaryPaneWidthForTotalWidth(w) / (double)w) : 0.28;
+                SEL s1 = NSSelectorFromString(@"setPreferredPrimaryWidthFraction:");
+                SEL s2 = NSSelectorFromString(@"setMinimumPrimaryWidth:");
+                SEL s3 = NSSelectorFromString(@"setMinimumSecondaryWidth:");
+                SEL s4 = NSSelectorFromString(@"setShowsTargetWhenSinglePage:");
+                SEL s5 = NSSelectorFromString(@"setRestoresNavigationWhenSinglePage:");
+                SEL s6 = NSSelectorFromString(@"setUsesFullWidthTargetInPortrait:");
+                SEL s7 = NSSelectorFromString(@"setHidesTargetBackButtonWhenSplit:");
+                if ([rule respondsToSelector:s1]) ((void (*)(id, SEL, double))objc_msgSend)(rule, s1, frac);
+                if ([rule respondsToSelector:s2]) ((void (*)(id, SEL, double))objc_msgSend)(rule, s2, 240.0);
+                if ([rule respondsToSelector:s3]) ((void (*)(id, SEL, double))objc_msgSend)(rule, s3, 360.0);
+                if ([rule respondsToSelector:s4]) ((void (*)(id, SEL, BOOL))objc_msgSend)(rule, s4, YES);
+                if ([rule respondsToSelector:s5]) ((void (*)(id, SEL, BOOL))objc_msgSend)(rule, s5, YES);
+                if ([rule respondsToSelector:s6]) ((void (*)(id, SEL, BOOL))objc_msgSend)(rule, s6, YES);
+                if ([rule respondsToSelector:s7]) ((void (*)(id, SEL, BOOL))objc_msgSend)(rule, s7, YES);
+            }
+        }
+    }
+    return rule;
 }
 
 static IMP orig_FMSplit_resolvePrimarySecondary = NULL;
@@ -596,6 +989,24 @@ static BOOL hook_FMSplit_resolvePrimarySecondary(UIViewController *self, SEL _cm
     return origRes;
 }
 
+static IMP orig_FMSplit_performPaneLayout = NULL;
+static void hook_FMSplit_performPaneLayout(UIViewController *self, SEL _cmd) {
+    ((void (*)(id, SEL))orig_FMSplit_performPaneLayout)(self, _cmd);
+    if (!XPIsPadDevice() || !self.isViewLoaded) return;
+    CGRect bounds = self.view.bounds;
+    UINavigationController *priNav = [self respondsToSelector:@selector(primaryNavigationController)]
+        ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(primaryNavigationController))
+        : nil;
+    UINavigationController *secNav = [self respondsToSelector:@selector(secondaryNavigationController)]
+        ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(secondaryNavigationController))
+        : nil;
+    BOOL dual = (bounds.size.width >= 860.0 && secNav && secNav.isViewLoaded && !secNav.view.hidden && secNav.viewControllers.count > 0);
+    CGFloat splitX = (dual && priNav && priNav.isViewLoaded)
+        ? CGRectGetMaxX(priNav.view.frame)
+        : XPPrimaryPaneWidthForTotalWidth(bounds.size.width);
+    XPUpdateSplitDividerInHost(self, dual, splitX);
+}
+
 static IMP orig_FMSplit_preferredFraction = NULL;
 static double hook_FMSplit_preferredFraction(UIViewController *self, SEL _cmd) {
     if (!XPIsPadDevice() && orig_FMSplit_preferredFraction) {
@@ -605,22 +1016,21 @@ static double hook_FMSplit_preferredFraction(UIViewController *self, SEL _cmd) {
     if (w >= 860.0) {
         return XPPrimaryPaneWidthForTotalWidth(w) / w;
     }
-    return 0.28;
+    return (gXPCustomSplitFraction >= 0.18 && gXPCustomSplitFraction <= 0.72) ? gXPCustomSplitFraction : 0.28;
 }
 
 static IMP orig_FMSplit_minPrimaryWidth = NULL;
 static double hook_FMSplit_minPrimaryWidth(id self, SEL _cmd) {
     double origMin = ((double (*)(id, SEL))orig_FMSplit_minPrimaryWidth)(self, _cmd);
     if (!XPIsPadDevice()) return origMin;
-    return (origMin > 300.0 || origMin <= 0.0) ? 280.0 : origMin;
+    return 240.0;
 }
 
 static IMP orig_FMSplit_configureFraction = NULL;
 static void hook_FMSplit_configureFraction(UIViewController *self, SEL _cmd, double fraction, BOOL showsTarget, BOOL reservesInset) {
     if (XPIsPadDevice()) {
         CGFloat w = self.isViewLoaded ? self.view.bounds.size.width : XPActiveWindowSize().width;
-        double targetFraction = (w >= 860.0) ? (XPPrimaryPaneWidthForTotalWidth(w) / w) : 0.28;
-        if (fraction > targetFraction) fraction = targetFraction;
+        fraction = (w >= 860.0) ? (XPPrimaryPaneWidthForTotalWidth(w) / w) : 0.28;
     }
     ((void (*)(id, SEL, double, BOOL, BOOL))orig_FMSplit_configureFraction)(self, _cmd, fraction, showsTarget, reservesInset);
 }
@@ -629,13 +1039,15 @@ static IMP orig_FMSplitRule_preferredFraction = NULL;
 static double hook_FMSplitRule_preferredFraction(id self, SEL _cmd) {
     double orig = ((double (*)(id, SEL))orig_FMSplitRule_preferredFraction)(self, _cmd);
     if (!XPIsPadDevice()) return orig;
-    return (orig > 0.30 || orig <= 0.0) ? 0.28 : orig;
+    CGFloat w = XPActiveWindowSize().width;
+    return (w >= 860.0) ? (XPPrimaryPaneWidthForTotalWidth(w) / w) : 0.28;
 }
 
 static IMP orig_FMSplitRule_setPreferredFraction = NULL;
 static void hook_FMSplitRule_setPreferredFraction(id self, SEL _cmd, double fraction) {
-    if (XPIsPadDevice() && (fraction > 0.30 || fraction <= 0.0)) {
-        fraction = 0.28;
+    if (XPIsPadDevice()) {
+        CGFloat w = XPActiveWindowSize().width;
+        fraction = (w >= 860.0) ? (XPPrimaryPaneWidthForTotalWidth(w) / w) : 0.28;
     }
     ((void (*)(id, SEL, double))orig_FMSplitRule_setPreferredFraction)(self, _cmd, fraction);
 }
@@ -646,6 +1058,170 @@ static NSUInteger hook_FMSplit_orientations(id self, SEL _cmd) {
         return UIInterfaceOrientationMaskAll;
     }
     return ((NSUInteger (*)(id, SEL))orig_FMSplit_orientations)(self, _cmd);
+}
+
+// Also support ParallelViewController (FMParallelNavigationModeViewControllerForiPad) if used
+static IMP orig_Parallel_halfWidth = NULL;
+static CGFloat hook_Parallel_halfWidth(UIViewController *self, SEL _cmd) {
+    if (!XPIsPadDevice() || !self.isViewLoaded) {
+        return orig_Parallel_halfWidth ? ((CGFloat (*)(id, SEL))orig_Parallel_halfWidth)(self, _cmd) : 0.0;
+    }
+    CGFloat w = self.view.bounds.size.width;
+    if (w >= 860.0) return XPPrimaryPaneWidthForTotalWidth(w);
+    return orig_Parallel_halfWidth ? ((CGFloat (*)(id, SEL))orig_Parallel_halfWidth)(self, _cmd) : (w * 0.5);
+}
+
+static IMP orig_Parallel_rightViewFrame = NULL;
+static CGRect hook_Parallel_rightViewFrame(UIViewController *self, SEL _cmd) {
+    if (!XPIsPadDevice() || !self.isViewLoaded) {
+        return orig_Parallel_rightViewFrame ? ((CGRect (*)(id, SEL))orig_Parallel_rightViewFrame)(self, _cmd) : CGRectZero;
+    }
+    CGRect b = self.view.bounds;
+    if (b.size.width >= 860.0) {
+        CGFloat pw = XPPrimaryPaneWidthForTotalWidth(b.size.width);
+        CGFloat hinge = 1.0;
+        XPUpdateSplitDividerInHost(self, YES, pw);
+        return CGRectMake(pw + hinge, 0.0, b.size.width - pw - hinge, b.size.height);
+    }
+    XPUpdateSplitDividerInHost(self, NO, 0.0);
+    return orig_Parallel_rightViewFrame ? ((CGRect (*)(id, SEL))orig_Parallel_rightViewFrame)(self, _cmd) : b;
+}
+
+// ---------------------------------------------------------------------------
+// 4b. Item Detail Duplicate Top-Left Back Arrow Fix (XDetail)
+// ---------------------------------------------------------------------------
+static const void *kXPHiddenDupBackKey = &kXPHiddenDupBackKey;
+
+static BOOL XPIsXDetailBackButtonCandidate(UIView *v) {
+    if (!v) return NO;
+    NSString *cls = NSStringFromClass([v class]);
+    if ([cls containsString:@"AppBarImageItemView"] ||
+        [cls containsString:@"PCAppBarImageItemView"] ||
+        [cls containsString:@"XDetailSideNavigationSlot"] ||
+        [cls containsString:@"BackgroundButton"] ||
+        [cls isEqualToString:@"_UIButtonBarButton"] ||
+        [v isKindOfClass:[UIButton class]]) {
+        return YES;
+    }
+    return NO;
+}
+
+static void XPCollectTopLeftBackCandidates(UIView *view, UIView *rootView, NSMutableArray<UIView *> *out, int depth) {
+    if (!view || depth > 10) return;
+    if (view != rootView) {
+        NSString *cls = NSStringFromClass([view class]);
+        if ([cls containsString:@"AppBarSearchBar"] ||
+            [view isKindOfClass:[UICollectionView class]] ||
+            [view isKindOfClass:[UITableView class]]) {
+            return;
+        }
+        BOOL wasHiddenByUs = [objc_getAssociatedObject(view, kXPHiddenDupBackKey) boolValue];
+        if (!wasHiddenByUs && (view.hidden || view.alpha < 0.12)) {
+            return;
+        }
+        CGRect rect = [view convertRect:view.bounds toView:rootView];
+        if (rect.size.width >= 12.0 && rect.size.width <= 58.0 &&
+            rect.size.height >= 12.0 && rect.size.height <= 58.0 &&
+            rect.origin.x >= -6.0 && rect.origin.x < 68.0 &&
+            rect.origin.y >= 0.0 && rect.origin.y < 110.0 &&
+            XPIsXDetailBackButtonCandidate(view)) {
+            // Skip if an ancestor is already collected
+            BOOL hasAncestor = NO;
+            for (UIView *existing in out) {
+                if ([view isDescendantOfView:existing]) {
+                    hasAncestor = YES;
+                    break;
+                }
+            }
+            if (!hasAncestor) {
+                [out addObject:view];
+                return;
+            }
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        XPCollectTopLeftBackCandidates(sub, rootView, out, depth + 1);
+    }
+}
+
+static void XPDeduplicateXDetailBackButtons(UIView *rootView) {
+    if (!XPIsPadDevice() || !rootView || !rootView.window) return;
+    NSMutableArray<UIView *> *candidates = [NSMutableArray array];
+    XPCollectTopLeftBackCandidates(rootView, rootView, candidates, 0);
+    if (candidates.count == 0) return;
+
+    // First restore any previously hidden-by-us candidate so we re-evaluate cleanly
+    NSMutableArray<UIView *> *active = [NSMutableArray array];
+    for (UIView *v in candidates) {
+        if ([objc_getAssociatedObject(v, kXPHiddenDupBackKey) boolValue]) {
+            v.hidden = NO;
+            objc_setAssociatedObject(v, kXPHiddenDupBackKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        if (!v.hidden && v.alpha >= 0.12) {
+            [active addObject:v];
+        }
+    }
+    if (active.count < 2) return;
+
+    // Keep the frontmost (last in subview draw order, highest alpha) button in each overlapping cluster
+    for (NSInteger i = (NSInteger)active.count - 1; i >= 0; i--) {
+        UIView *keeper = active[i];
+        if (keeper.hidden) continue;
+        CGRect kr = [keeper convertRect:keeper.bounds toView:rootView];
+        for (NSInteger j = i - 1; j >= 0; j--) {
+            UIView *other = active[j];
+            if (other.hidden) continue;
+            CGRect orRect = [other convertRect:other.bounds toView:rootView];
+            CGFloat dx = fabs(CGRectGetMidX(kr) - CGRectGetMidX(orRect));
+            CGFloat dy = fabs(CGRectGetMidY(kr) - CGRectGetMidY(orRect));
+            if (dx < 32.0 && dy < 24.0) {
+                other.hidden = YES;
+                objc_setAssociatedObject(other, kXPHiddenDupBackKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+        }
+    }
+}
+
+static UIView *XPFindXDetailRootViewFromView(UIView *view) {
+    UIResponder *r = view;
+    while (r) {
+        if ([r isKindOfClass:[UIViewController class]]) {
+            NSString *cls = NSStringFromClass([r class]);
+            if ([cls isEqualToString:@"XDetailViewController"] ||
+                [cls isEqualToString:@"XDetailAdaptiveViewController"]) {
+                UIViewController *vc = (UIViewController *)r;
+                return vc.isViewLoaded ? vc.view : nil;
+            }
+        }
+        r = r.nextResponder;
+    }
+    return nil;
+}
+
+static IMP orig_XDetailVC_viewDidLayout = NULL;
+static void hook_XDetailVC_viewDidLayout(UIViewController *self, SEL _cmd) {
+    ((void (*)(id, SEL))orig_XDetailVC_viewDidLayout)(self, _cmd);
+    if (self.isViewLoaded) {
+        XPDeduplicateXDetailBackButtons(self.view);
+    }
+}
+
+static IMP orig_XDetailAppBar_layoutSubviews = NULL;
+static void hook_XDetailAppBar_layoutSubviews(UIView *self, SEL _cmd) {
+    ((void (*)(id, SEL))orig_XDetailAppBar_layoutSubviews)(self, _cmd);
+    UIView *detailRoot = XPFindXDetailRootViewFromView(self);
+    if (detailRoot) {
+        XPDeduplicateXDetailBackButtons(detailRoot);
+    }
+}
+
+static IMP orig_XDetailGradAppBar_layoutSubviews = NULL;
+static void hook_XDetailGradAppBar_layoutSubviews(UIView *self, SEL _cmd) {
+    ((void (*)(id, SEL))orig_XDetailGradAppBar_layoutSubviews)(self, _cmd);
+    UIView *detailRoot = XPFindXDetailRootViewFromView(self);
+    if (detailRoot) {
+        XPDeduplicateXDetailBackButtons(detailRoot);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1437,7 +2013,8 @@ static BOOL XPShouldClampFlutterVC(UIViewController *vc) {
     }
     UIViewController *p = vc.parentViewController;
     while (p) {
-        if ([NSStringFromClass([p class]) isEqualToString:@"FMSplitHostViewController"]) {
+        NSString *pCls = NSStringFromClass([p class]);
+        if ([pCls isEqualToString:@"FMSplitHostViewController"]) {
             if (p.isViewLoaded && p.view.bounds.size.width >= 860.0) {
                 if ([p respondsToSelector:@selector(visiblePanes)]) {
                     NSArray *panes = ((id (*)(id, SEL))objc_msgSend)(p, @selector(visiblePanes));
@@ -1446,6 +2023,10 @@ static BOOL XPShouldClampFlutterVC(UIViewController *vc) {
                 if (XPHasActiveSplitSecondaryInVC(p)) {
                     return NO;
                 }
+            }
+        } else if ([pCls containsString:@"Parallel"]) {
+            if (p.isViewLoaded && p.view.bounds.size.width >= 860.0) {
+                return NO;
             }
         }
         p = p.parentViewController;
@@ -1520,8 +2101,9 @@ static void XPApplyFlutterCenteredClamp(UIViewController *vc) {
         }
         XPUpdateFlutterHairlineBorders(vc.view, YES);
     } else {
+        BOOL wasClamped = [objc_getAssociatedObject(vc.view, kXPBordersAddedKey) boolValue];
         if (fabs(vc.view.frame.size.width - supBounds.size.width) > 1.0 &&
-            XPShouldClampFlutterVC(vc)) {
+            (XPShouldClampFlutterVC(vc) || wasClamped)) {
             vc.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
             vc.view.frame = supBounds;
         }
@@ -1762,6 +2344,10 @@ void XPInstallStageManagerLayoutHooks(void) {
     if (savedPhoneDelta >= -1 && savedPhoneDelta <= 1) {
         gXPHomeColumnDeltaPhone = savedPhoneDelta;
     }
+    double savedSplitFrac = [[NSUserDefaults standardUserDefaults] doubleForKey:kXPSplitPrimaryFractionKey];
+    if (savedSplitFrac >= 0.18 && savedSplitFrac <= 0.72) {
+        gXPCustomSplitFraction = savedSplitFrac;
+    }
 
     // 1. Contextual UIScreen bounds
     XPHookInstance([UIScreen class], @selector(bounds), (IMP)hook_UIScreen_bounds, &orig_UIScreen_bounds);
@@ -1813,14 +2399,34 @@ void XPInstallStageManagerLayoutHooks(void) {
         XPHookInstance(fmSplit, @selector(traitCollection), (IMP)hook_FMSplit_traitCollection, &orig_FMSplit_traitCollection);
     }
     XPHookInstance(fmSplit, NSSelectorFromString(@"resolvePrimaryFrame:secondaryFrame:"), (IMP)hook_FMSplit_resolvePrimarySecondary, &orig_FMSplit_resolvePrimarySecondary);
+    XPHookInstance(fmSplit, NSSelectorFromString(@"performPaneLayout"), (IMP)hook_FMSplit_performPaneLayout, &orig_FMSplit_performPaneLayout);
     XPHookInstance(fmSplit, NSSelectorFromString(@"preferredPrimaryWidthFraction"), (IMP)hook_FMSplit_preferredFraction, &orig_FMSplit_preferredFraction);
     XPHookInstance(fmSplit, NSSelectorFromString(@"minimumPrimaryWidth"), (IMP)hook_FMSplit_minPrimaryWidth, &orig_FMSplit_minPrimaryWidth);
     XPHookInstance(fmSplit, NSSelectorFromString(@"configurePrimaryWidthFraction:showsTargetWhenSinglePage:reservesTargetHeaderTopInset:"), (IMP)hook_FMSplit_configureFraction, &orig_FMSplit_configureFraction);
     XPHookInstance(fmSplit, @selector(supportedInterfaceOrientations), (IMP)hook_FMSplit_orientations, &orig_FMSplit_orientations);
 
+    Class fmSplitEnv = objc_getClass("FMSplitEnvironment");
+    XPHookClass(fmSplitEnv, NSSelectorFromString(@"allowsSplitForView:"), (IMP)hook_FMSplitEnv_allowsSplit, &orig_FMSplitEnv_allowsSplit);
+    XPHookClass(fmSplitEnv, NSSelectorFromString(@"resolveFramesForView:primaryWidthFraction:minimumPrimaryWidth:minimumSecondaryWidth:primaryFrame:secondaryFrame:"), (IMP)hook_FMSplitEnv_resolveFrames, &orig_FMSplitEnv_resolveFrames);
+
+    Class fmSplitRouter = objc_getClass("FMSplitRouter");
+    XPHookClass(fmSplitRouter, NSSelectorFromString(@"ruleForSource:targetURL:"), (IMP)hook_FMSplitRouter_ruleForSource, &orig_FMSplitRouter_ruleForSource);
+
     Class fmSplitRule = objc_getClass("FMSplitRouteRule");
     XPHookInstance(fmSplitRule, NSSelectorFromString(@"preferredPrimaryWidthFraction"), (IMP)hook_FMSplitRule_preferredFraction, &orig_FMSplitRule_preferredFraction);
     XPHookInstance(fmSplitRule, NSSelectorFromString(@"setPreferredPrimaryWidthFraction:"), (IMP)hook_FMSplitRule_setPreferredFraction, &orig_FMSplitRule_setPreferredFraction);
+
+    Class parallelVC = objc_getClass("ParallelViewController");
+    XPHookInstance(parallelVC, NSSelectorFromString(@"halfWidth"), (IMP)hook_Parallel_halfWidth, &orig_Parallel_halfWidth);
+    XPHookInstance(parallelVC, NSSelectorFromString(@"rightViewFrame"), (IMP)hook_Parallel_rightViewFrame, &orig_Parallel_rightViewFrame);
+
+    // 4b. Item Detail Duplicate Back Arrow Fix
+    Class xDetailVC = objc_getClass("XDetailViewController");
+    XPHookInstance(xDetailVC, @selector(viewDidLayoutSubviews), (IMP)hook_XDetailVC_viewDidLayout, &orig_XDetailVC_viewDidLayout);
+    Class xDetailAppBar = objc_getClass("_TtC7XDetail17AppBarContentView");
+    XPHookInstance(xDetailAppBar, @selector(layoutSubviews), (IMP)hook_XDetailAppBar_layoutSubviews, &orig_XDetailAppBar_layoutSubviews);
+    Class xDetailGradAppBar = objc_getClass("_TtC7XDetail25GradientAppBarContentView");
+    XPHookInstance(xDetailGradAppBar, @selector(layoutSubviews), (IMP)hook_XDetailGradAppBar_layoutSubviews, &orig_XDetailGradAppBar_layoutSubviews);
 
     // 5. Window Metric Providers
     Class tbPadCfg = objc_getClass("TBIPadConfig");
